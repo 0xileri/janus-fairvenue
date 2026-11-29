@@ -1,0 +1,175 @@
+# JANUS build status
+
+Updated 2026-11-29 (UTC). JANUS is code-complete for P0 to P2 and passes its offline tests. A signed
+dry run with its own key passed. It has never placed a live order, and nothing here is evidence
+of profitability.
+
+## Signed dry run (2026-11-29, 13:19-13:21 UTC, own key, no actions signed)
+
+- **Key:** its own season 2 key, agent `725409b7…`, expires 2026-11-30 13:18 UTC. It is stored
+  0600 in `~/.janus/keys/`, with paths only in `~/.janus/janus.env` (0600).
+- **Custody:** created on first use (`custody_initialized: true`), then reopened with
+  `initialize=False` on the next run.
+- **Context:** `fee_mode` FIXED (wire value 0), `leverage` "10", admission open,
+  `account_settings_enabled` true. These field names are now confirmed live.
+- **Day-open ritual:** equity 1,010, flat. Fee mode and leverage were left unchanged, because
+  settings changes are off.
+- **2 minutes of looping dry run:**
+  - 20 ticks, 0 signed actions;
+  - 22 public reads and 21 account reads (about 10 signed reads a minute);
+  - 4 LP ladder refreshes detected;
+  - mark age median 2.6 s, max 10.7 s;
+  - mark minus mid from -1.5 to +13.1 bps;
+  - one transient `account_read_failed`, recovered on the next read.
+- **Would-quotes:** about 58,898.7 / 58,938.5, one lot each, with the entry bid kept under the
+  mark. JANUS adopted `fv_bot`'s working orders on the shared account and would cancel them
+  (`not_wanted`, `restriction_or_kind`, `reprice`, `lp_refresh`). That confirms the two bots
+  must not run live together.
+
+## Completed
+
+| Phase | Item | Where |
+| --- | --- | --- |
+| Spec | `JANUS_SPEC.md` v1.3 with every requested correction (section 13) and an assumptions table (section 14) | `JANUS_SPEC.md` |
+| P0 | SDK adapter (pinned pins, SHA-256 load, custody per key, outcome mapping, public `native_market`) | `janus/sdk_adapter.py` |
+| P0 | Config validation (decimal strings only, bounds, operator approval gate, env-only secret paths) | `janus/config.py` |
+| P0 | Public observation, response vs market-data freshness, external book, clock skew | `janus/echo.py` |
+| P0 | Signed account reconciliation, own-order registry, duplicate prevention, FairLag `pending` handling, fill dedupe by `(lineage, position)`, 64-row gap detection | `janus/engine.py`, `janus/pulse.py` |
+| P0 | Mark-anchored post-only quoting, lot sizing, entry restrictions, bounded reduce-only exits, soft and hard caps | `janus/pulse.py` |
+| P0 | Serialized executor, priorities, command budget, jittered backoff, per-result state updates | `janus/engine.py` |
+| P0 | Exact-original recovery as an absolute signing lock, startup recovery | `janus/engine.py` |
+| P0 | Dead man's switch (arm, refresh, no new risk when unarmed) | `janus/sentinel.py`, `janus/engine.py` |
+| P0 | Journal (SQLite WAL, redaction, health flag that halts exposure) | `janus/journal.py` |
+| P0 | Hourly and daily scoring, external flow and reset detection, Sharpe (population and sample) | `janus/scoring.py` |
+| P0 | States, hour and day loss stops, conditional hourly and mandatory midnight reduction, emergency IOC, key expiry | `janus/sentinel.py` |
+| P0 | CLI (observe, dry-run, live, flatten, status, report), process lock, STOP file and signals, graceful shutdown, in-process key rotation | `janus/cli.py`, `janus/engine.py` |
+| P1 | Volatility half-width (off by default), asymmetric inventory skew, retention rules, LP refresh detection, fill intensity, markouts at 5/15/30/60 s, adverse-side widening and pause, bounded adaptive size (off by default) | `echo.py`, `pulse.py`, `autopsy.py` |
+| P2 | Microstructure, execution reliability, PNL vs FIXED fee comparison, reproducible Markdown report | `janus/autopsy.py` |
+| Ops | `README.md`, `config.example.toml`, `.env.example`, `.gitignore`, systemd unit (defaults to observe), `deploy/renew-key.sh` | |
+
+## Test results
+
+- `python -m unittest discover -s tests -t .`: **78 tests, OK**, in WSL Ubuntu with Python 3.12.16.
+- Offline simulation (fake exchange, static book, 3 minutes):
+  - 12 commands in total, 4 per minute: a dead man's switch refresh every 30 s, plus one quote
+    per side each time the old one expired;
+  - no cancel/replace churn;
+  - about 10 signed account reads per minute.
+- CLI smoke test against the live public endpoint (`observe`, 25 s, read-only, no key):
+  - The book parsed.
+  - The fee schedule was journaled.
+  - `status` and `report` worked.
+  - Without approval, the example config refused before any network call.
+  - `dry-run` with no paths exited with the names of the missing variables.
+  - The state dir is 0700, the journal 0600.
+
+Covered by tests:
+- lot and tick precision, and off-grid refusal;
+- entry and exit restrictions: mid above the mark, mark outside the BBO, the exit bound;
+- inventory and margin limits, including working orders;
+- partial fills;
+- stale response against stale mark;
+- empty and one-sided books;
+- a cancel/fill race (re-read before placing);
+- `outcome_unknown` lock and recovery;
+- `not_placed` rebuilt fresh;
+- duplicate prevention while an order is not yet visible or FairLag-held;
+- the dead man's switch: refused arm, expiry margin, refresh;
+- account outage;
+- rate-limit backoff;
+- the fill-history gap;
+- daily reset as external flow;
+- hourly returns, Sharpe and zero variance;
+- missing or late stamps;
+- redaction;
+- journal failure halting exposure;
+- graceful shutdown (recover, then kill-all);
+- crash recovery;
+- the STOP file;
+- key rotation, and a refused incoming key;
+- the day-open settings ritual;
+- an emergency midnight IOC;
+- markouts, adverse selection and bounded adaptive size;
+- LP refresh;
+- the volatility term;
+- the fee comparison;
+- report reproducibility;
+- dry-run never calling `submit`.
+
+## Verified assumptions (2026-11-29)
+
+- **Pin:**
+  - commit `cfe897df2ab29153630e83a8365d95ca41ebc07e` is the head of `main` (GitHub API);
+  - the package is `fairvenue-schema6-agent` 0.4.7;
+  - the artifact SHA-256 is `ba25da81…32d4`, the same via the GitHub contents API and the local
+    checkout;
+  - the kit's own tests pass (130 OK).
+- **Deployment:** chain 421614, settlement `0xfd5e…bbd`, config hash `0x416c…4bbd`, origin
+  `https://app.fairvenue.xyz/`.
+- **Keys** last 24 hours: `max_expiry_ms` equals `expires_at_ms`, observed on two keys.
+- **Custody** is bound to the key's grant through the identity hash, so each key needs its own
+  database.
+- **Live market:** tick 0.1, step 0.001, and the LP's 5-level wall of 0.001 BTC per level.
+  - Fees: FIXED maker 0.00003 and taker 0.00012; PNL base 0.02 and taker surcharge 0.04.
+  - In a 25 s sample the mark sat 10 to 20 bps above the mid, outside the BBO. That is the
+    spec's "mark outside the BBO" case, and why entries are mark-anchored.
+- **SDK behaviour, read from source:**
+  - the outcome codes;
+  - `submit` takes the nonce and expiry from one signed context read;
+  - fee mode in the context is 0 for FIXED and 1 for PNL;
+  - the account view is the latest 64 orders and fills.
+
+## Pending (needs you, or a live session)
+
+1. ~~A key for JANUS~~ (done 2026-11-29). Renew it daily with `deploy/renew-key.sh
+   /mnt/c/Users/HP/Downloads`. It expires 2026-11-30 13:18 UTC.
+2. ~~Signed dry-run~~ (done, see above).
+3. **One bot per account.** `fv_bot` currently trades live on the same account. Both bots'
+   orders and the position are account-wide. Stop `fv_bot` before running JANUS live, because
+   JANUS adopts and manages every working order of the account.
+4. **Short live trial,** only after your explicit go-ahead: `live --confirm-testnet` at default
+   P0 limits, then a 24-hour soak (calendar in spec section 11).
+5. **Fee mode comparison** in practice, then freeze `target_fee_mode`, and enable the change if
+   you want it.
+6. **Practice-day `report`,** to decide whether the P1 settings (`vol_half_width_multiple`,
+   `adaptive.enabled`) are worth enabling. Freeze the config before 10 Dec.
+
+## Unresolved assumptions and live validation requirements
+
+- The official hourly sampling time and method are unpublished (issue #8). JANUS uses the first
+  equity sample after each boundary and rejects one more than 5 minutes late.
+- The daily balance reset's timing and mechanism are unknown. It is detected as an unexplained
+  wallet change (tolerance 0.5 USDC), assuming realized PnL changes only with fills.
+- Whether `wallet_balance` already nets fees and realized PnL is unverified. The tolerance
+  absorbs fee-sized gaps.
+- The exact PNL fee formula: the counterfactual assumes the base rate on profitable closing
+  fills, plus the taker surcharge on taker closes.
+- The LP refresh cadence is unknown and only measured.
+- The thresholds below are assumptions to tune on practice data:
+
+| Threshold | Value |
+| --- | --- |
+| Hour risk | 0.50 USDC |
+| Mark stale | 15 s |
+| Response stale | 6 s |
+| Exit bound | 3 bps |
+| Volatility lookback | 30 minutes |
+| Adverse markout | -1 bps |
+
+- Fill `settlement` is parsed as a state string or a `{state}` object. Only `fee`, `role`,
+  `price` and `quantity` are used for scoring.
+- The mark-age threshold (15 s) sits close to the observed maximum (10.7 s in 2 minutes).
+  Measure over a full day before tightening it.
+- The SDK exposes no `Retry-After`, so backoff is purely exponential with jitter.
+- Fill intensity is measured per process lifetime. Persisted quote time is in the journal.
+- The dead man's switch is enforced by the operator, not proven. A rejected or lapsed arm means
+  orders are unprotected, so JANUS stops new entries.
+
+## Explicitly not built
+
+- No external BTC reference (P3 in v1.2, kept out).
+- No offline replay simulator.
+- No dashboard.
+- No automatic switching of strategy or fee mode on scoring days.
+- No GitHub issue filing.
+- No second key or account.

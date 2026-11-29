@@ -1,0 +1,91 @@
+# JANUS v1.3 example config. No secrets here: key, pin and custody paths come from the
+# environment (see .env.example). Decimals are strings; whole numbers are integers.
+# Every market parameter below is an assumption to validate live (JANUS_SPEC.md section 14).
+
+[approval]
+# The SDK may only connect to an origin and pins the operator approved separately.
+# Set both after confirming that approval; observe, dry-run, live and flatten refuse otherwise.
+operator_approved = false
+evidence = ""
+
+[paths]
+state_dir = "~/.janus"
+journal_db = "~/.janus/janus.sqlite"
+
+[market]
+symbol = "BTCUSDC"
+poll_seconds = "2.5"              # public native_market read
+account_reconcile_seconds = "5"   # signed account read, also after every signed action
+context_refresh_seconds = "60"    # signed context (fee mode, leverage, admission)
+response_stale_seconds = "6"      # our copy of a reply is too old
+mark_stale_seconds = "15"         # the mark inside the reply is too old (server clock)
+clock_skew_warn_seconds = "2"
+lp_refresh_min_levels = 3
+
+[quote]
+size_steps = 1                    # whole lots of the live step_size
+min_half_width_ticks = 3
+half_spread_capture = "0.5"       # fraction of the external half-spread
+improve_ticks = 1                 # improve the external best by this many ticks, if safe
+entry_min_mark_distance_ticks = 1
+inventory_skew_bps = "2"          # reservation shift at full inventory
+heavy_widen_ticks_max = 4
+light_tighten_ticks_max = 2
+vol_half_width_multiple = "0"     # P1 dynamic width; 0 = off
+gtc_lifetime_seconds = 90
+reprice_threshold_ticks = 3
+min_requote_seconds = "5"
+behind_best_requote_ticks = 2
+
+[exit]
+max_through_mark_bps = "3"        # reduce-only exits may sit this far through the mark
+ioc_max_slippage_bps = 20
+one_shot_lifetime_seconds = 20
+
+[inventory]
+soft_steps = 3
+hard_steps = 5
+margin_buffer_fraction = "0.5"
+
+[flatten]
+hour_window_seconds = 180         # conditional hourly reduction window
+hour_min_steps = 1
+hour_risk_usdc = "0.50"           # reduce when 1-sigma next-hour risk reaches this
+hour_emergency_seconds = 30
+hour_emergency_min_steps = 2
+hour_emergency_cost_multiple = "2"
+day_window_seconds = 600          # mandatory pre-midnight reduction
+day_emergency_seconds = 60
+vol_lookback_minutes = 30
+
+[risk]
+hour_loss_stop_usdc = "3"
+day_loss_stop_usdc = "8"
+max_commands_per_minute = 10
+backoff_start_seconds = "3"
+backoff_cap_seconds = "60"
+key_expiry_margin_seconds = 300
+
+[dms]
+deadline_seconds = 90
+refresh_seconds = 30
+
+[settings]
+# Off by default: leverage and fee mode change only when the user asks.
+allow_fee_mode_change = false
+target_fee_mode = "keep"          # keep | PNL | FIXED (freeze after the practice comparison)
+allow_leverage_change = false
+target_leverage = "keep"          # keep | 1..100
+
+[scoring]
+flow_tolerance_usdc = "0.5"
+
+[adaptive]
+# P1. Off until a P0 live trial is clean.
+enabled = false
+max_size_steps = 2
+min_fills = 10
+markout_horizon_seconds = 30
+adverse_markout_bps = "-1.0"
+adverse_widen_ticks = 3
+adverse_pause_seconds = 300

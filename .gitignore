@@ -1,0 +1,35 @@
+# Keys and credentials: never commit. Every JSON file is ignored, which covers bot key files.
+*.json
+*.key
+*.pem
+fairvenue-*.json
+.env*
+!.env.example
+
+# Custody, wallets, journals and data folders
+custody/
+keys/
+wallet*/
+*.sqlite
+*.sqlite-*
+*.db
+journal*
+!janus/journal.py
+data/
+state/
+reports/
+
+# Logs (may hold request metadata)
+logs/
+*.log
+*.out
+
+# Per-machine config: it holds the operator-approval flag. config.example.toml is the template.
+config.toml
+STOP
+
+# Python build output
+__pycache__/
+*.egg-info/
+build/
+dist/

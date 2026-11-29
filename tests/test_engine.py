@@ -1,0 +1,268 @@
+import asyncio
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+from janus.config import SecretPaths
+from janus.models import BUY, P_REDUCE, SELL, Intent, Outcome
+from janus.scoring import DAY_MS
+
+from tests.fakes import FakeAdapter, FakeClock, make_config, make_engine, warm
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def places(adapter):
+    return [a["order"] for a, _ in adapter.submits if a["type"] == "place"]
+
+
+class EngineCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def engine(self, mode="live", **kw):
+        return make_engine(self.tmp, mode, **kw)
+
+
+class DryRunAndObserve(EngineCase):
+    def test_dry_run_never_calls_submit(self):
+        engine, clock, adapter = self.engine("dry_run")
+        results = run(warm(engine, ticks=6))
+        self.assertEqual(adapter.submits, [])
+        self.assertTrue(any(i.kind == "place" for r in results for i in r.intents))
+
+    def test_observe_reads_public_only(self):
+        engine, clock, _ = self.engine("observe")
+        run(warm(engine, ticks=3))
+        self.assertGreaterEqual(engine.public.calls, 2)
+        self.assertIsNone(engine.adapter)
+
+
+class LiveQuoting(EngineCase):
+    def test_arms_dms_first_then_places_exact_post_only_orders(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        kinds = adapter.kinds()
+        self.assertEqual(kinds[0], "dead_man_switch")
+        orders = places(adapter)
+        self.assertEqual({o["side"] for o in orders}, {BUY, SELL})
+        for order in orders:
+            self.assertIsInstance(order["price"], str)
+            self.assertEqual(order["quantity"], "0.001")
+            self.assertTrue(order["post_only"])
+            self.assertEqual(order["time_in_force"], "GTC")
+        lifetimes = {a["type"] if a["type"] != "place" else "place": l for a, l in adapter.submits}
+        self.assertEqual(lifetimes["place"], 90_000)
+        self.assertEqual(lifetimes["dead_man_switch"], 20_000)
+
+    def test_dms_refused_means_no_new_risk(self):
+        engine, clock, adapter = self.engine()
+        adapter.outcomes.extend([Outcome("not_placed", "rejected")])
+        run(warm(engine, ticks=2))  # Tick 1 day-open, tick 2 the refused arm.
+        self.assertEqual(places(adapter), [])
+        run(warm(engine, ticks=1))
+        self.assertTrue(places(adapter))  # Arm accepted on the retry, then quotes.
+
+    def test_no_duplicate_when_order_not_yet_visible(self):
+        engine, clock, adapter = self.engine()
+        adapter.hide_new_orders = True
+        run(warm(engine, ticks=12))
+        buys = [o for o in places(adapter) if o["side"] == BUY]
+        self.assertEqual(len(buys), 1)
+
+    def test_cancel_fill_race_reconciles_before_placing(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        adapter.mark = "58300.0"  # Mark drops: the resting bid is now too high.
+        adapter.market_kwargs = {"bid": "58284.6", "ask": "58324.6"}
+        engine.public.kwargs = {"mark": "58300.0", "bid": "58284.6", "ask": "58324.6"}
+        adapter.fill_on_cancel = "0.001"  # The bid fills before our cancel lands.
+        adapter.log.clear()
+        run(warm(engine, ticks=3))
+        self.assertIn("cancel", adapter.log)
+        after = adapter.log[adapter.log.index("cancel") + 1:]
+        if "place" in after:
+            self.assertIn("account", after[:after.index("place")])
+        self.assertEqual(engine.echo.account.position, Decimal("0.001"))
+
+    def test_partial_fill_reduce_only_never_oversized(self):
+        engine, clock, adapter = self.engine()
+        adapter.position = "0.001"
+        run(warm(engine, ticks=2))
+        intent = Intent(P_REDUCE, "place", "exit", side=SELL, price=Decimal("58400.0"),
+                        quantity=Decimal("0.002"), reduce_only=True)
+        self.assertFalse(engine.revalidate(intent))
+        intent.quantity = Decimal("0.001")
+        self.assertTrue(engine.revalidate(intent))
+        intent.side = BUY  # Would add to a long: refused.
+        self.assertFalse(engine.revalidate(intent))
+
+    def test_ioc_uses_one_shot_lifetime_and_slippage_bound(self):
+        engine, clock, adapter = self.engine()
+        action, lifetime = engine.executor.build(
+            Intent(P_REDUCE, "ioc", "x", side=SELL, quantity=Decimal("0.002"), reduce_only=True),
+            Decimal("0.1"), Decimal("0.001"))
+        self.assertEqual(lifetime, 20_000)
+        self.assertEqual(action["order"]["max_slippage_bps"], 20)
+        self.assertTrue(action["order"]["reduce_only"])
+        self.assertIsNone(action["order"]["price"])
+
+    def test_midnight_emergency_ioc_flattens(self):
+        clock = FakeClock()
+        clock.wall = clock.wall - clock.wall % DAY_MS + DAY_MS - 40_000  # 40 s before 00:00.
+        engine, clock, adapter = self.engine(clock=clock)
+        engine.ritual_day = engine.clock.wall_ms() - engine.clock.wall_ms() % DAY_MS
+        adapter.position = "0.002"
+        run(warm(engine, ticks=2, seconds=2))
+        iocs = [o for o in places(adapter) if o["order_type"] == "MARKET"]
+        self.assertTrue(iocs)
+        self.assertEqual((iocs[0]["side"], iocs[0]["quantity"], iocs[0]["reduce_only"]),
+                         (SELL, "0.002", True))
+
+
+class Outcomes(EngineCase):
+    def test_outcome_unknown_is_an_absolute_signing_lock(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=1))
+        adapter.outcomes.append(Outcome("outcome_unknown", "deadline"))
+        adapter.recoveries.extend(["unresolved", "unresolved", "accepted"])
+        run(warm(engine, ticks=1))
+        self.assertTrue(adapter.pending)
+        count = len(adapter.submits)
+        run(warm(engine, ticks=8, seconds=10))  # FakeAdapter asserts nothing is signed.
+        self.assertEqual(adapter.recover_calls, 3)
+        self.assertFalse(adapter.pending)
+        self.assertGreaterEqual(len(adapter.submits), count)
+
+    def test_not_placed_is_definitive_and_rebuilt_fresh(self):
+        engine, clock, adapter = self.engine()
+        adapter.outcomes.extend([Outcome("accepted"), Outcome("not_placed", "rejected")])
+        run(warm(engine, ticks=4))
+        self.assertEqual(adapter.recover_calls, 0)
+        sides = [o["side"] for o in places(adapter)]
+        self.assertGreaterEqual(sides.count(BUY) + sides.count(SELL), 3)  # Refused one rebuilt.
+
+    def test_rate_limit_backs_off(self):
+        engine, clock, adapter = self.engine()
+        adapter.outcomes.extend([Outcome("accepted"), Outcome("not_placed", "rate_limited")])
+        run(warm(engine, ticks=2, seconds=0.1))
+        self.assertTrue(engine.executor.in_backoff())
+        count = len(adapter.submits)
+        run(engine.tick())
+        self.assertEqual(len(adapter.submits), count)
+        clock.advance(4)
+        engine.last_account = -1e9
+        run(engine.tick())
+        self.assertGreater(len(adapter.submits), count)
+
+    def test_account_outage_pauses_entries(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        adapter.fail_account = "unavailable"
+        before = len(places(adapter))
+        run(warm(engine, ticks=6))
+        self.assertEqual(engine.decision.state, "PAUSED")
+        self.assertIn("account_stale", engine.decision.reasons)
+        self.assertEqual(len(places(adapter)), before)
+
+    def test_crash_recovery_first(self):
+        clock = FakeClock()
+        adapter = FakeAdapter(clock)
+        adapter.pending = True
+        engine, clock, adapter = self.engine(clock=clock, adapter=adapter)
+        run(engine.tick())
+        self.assertEqual(adapter.recover_calls, 1)
+        self.assertEqual(adapter.submits, [])
+
+    def test_fill_history_gap_logged(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=1))
+        adapter.fill_count, adapter.truncated = 80, True
+        engine.dirty = True
+        run(warm(engine, ticks=1))
+        events = [k for (k,) in engine.journal.rows("SELECT kind FROM events")]
+        self.assertIn("fill_history_gap", events)
+
+
+class DayOpenAndShutdown(EngineCase):
+    def test_settings_untouched_by_default(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        self.assertNotIn("fee_mode", adapter.kinds())
+        self.assertNotIn("leverage", adapter.kinds())
+
+    def test_settings_only_when_allowed_and_flat(self):
+        cfg = make_config(self.tmp, settings={"allow_fee_mode_change": True,
+                                              "target_fee_mode": "PNL",
+                                              "allow_leverage_change": True,
+                                              "target_leverage": "1"})
+        engine, clock, adapter = self.engine(cfg=cfg)
+        adapter.position = "0.001"
+        run(warm(engine, ticks=2))
+        self.assertNotIn("fee_mode", adapter.kinds())
+        adapter.position = "0"
+        engine2, _, adapter2 = make_engine(self.tmp, "live", cfg=cfg)
+        run(warm(engine2, ticks=2))
+        self.assertIn("fee_mode", adapter2.kinds())
+        self.assertIn("leverage", adapter2.kinds())
+
+    def test_shutdown_recovers_then_kills_all(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        adapter.pending = True
+        adapter.recoveries.append("accepted")
+        run(engine.shutdown())
+        self.assertEqual(adapter.recover_calls, 1)
+        self.assertEqual(adapter.kinds()[-1], "kill_all")
+        self.assertTrue(adapter.closed)
+
+    def test_stop_file_stops(self):
+        engine, clock, adapter = self.engine()
+        (Path(self.tmp) / "STOP").write_text("")
+        run(engine.tick())
+        self.assertTrue(engine.stop.is_set())
+
+    def test_key_rotation_kills_then_swaps(self):
+        keys = Path(self.tmp) / "keys"
+        keys.mkdir()
+        (keys / "key.json").write_text("old")
+        (keys / "incoming.json").write_text("new")
+        paths = SecretPaths(keys / "key.json", keys / "incoming.json", keys / "pins.json",
+                            Path(self.tmp) / "custody")
+        clock = FakeClock()
+        fresh = FakeAdapter(clock)
+        engine, clock, adapter = self.engine(
+            clock=clock, paths=paths, reopen=lambda p: fresh,
+            validate_key=lambda p, k: {"agent": "b" * 16, "expires_at_ms": 1})
+        run(engine.tick())
+        self.assertEqual(adapter.kinds(), ["kill_all"])
+        self.assertTrue(adapter.closed)
+        self.assertIs(engine.adapter, fresh)
+        self.assertEqual((keys / "key.json").read_text(), "new")
+        self.assertEqual((keys / "retired" / f"{'a' * 16}.json").read_text(), "old")
+
+    def test_refused_incoming_key_is_set_aside(self):
+        keys = Path(self.tmp) / "keys"
+        keys.mkdir()
+        (keys / "key.json").write_text("old")
+        (keys / "incoming.json").write_text("bad")
+        paths = SecretPaths(keys / "key.json", keys / "incoming.json", keys / "pins.json",
+                            Path(self.tmp) / "custody")
+
+        def refuse(p, k):
+            error = Exception("previous_deployment")
+            error.code = "previous_deployment"
+            raise error
+
+        engine, clock, adapter = self.engine(paths=paths, reopen=lambda p: None, validate_key=refuse)
+        run(engine.tick())
+        self.assertFalse((keys / "incoming.json").exists())
+        self.assertEqual((keys / "key.json").read_text(), "old")
+        self.assertEqual(adapter.submits, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

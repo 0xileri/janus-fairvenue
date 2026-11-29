@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "janus-fairvenue-bot"
+version = "1.3.0"
+description = "JANUS: BTCUSDC maker bot for the FairVenue TS2 season 2 native TESTNET (mock tokens)"
+readme = "README.md"
+requires-python = ">=3.11"
+# No dependencies are declared on purpose. The only runtime dependency is the native SDK
+# fairvenue-schema6-agent 0.4.7, installed from the pinned agent-kit checkout (see README).
+# Never let pip resolve it from PyPI: a same-named package there is not the operator's SDK.
+dependencies = []
+
+[project.scripts]
+janus = "janus.cli:main"
+
+[tool.setuptools]
+packages = ["janus"]

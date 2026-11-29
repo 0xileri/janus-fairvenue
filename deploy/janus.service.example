@@ -1,0 +1,29 @@
+# systemd unit for a small Linux VPS. Defaults to OBSERVE (public reads only).
+# Going live is an explicit edit: change ExecStart to the live line below, then
+#   sudo systemctl daemon-reload && sudo systemctl restart janus
+# Install:  sudo cp janus.service.example /etc/systemd/system/janus.service
+#           sudo systemctl enable --now janus
+[Unit]
+Description=JANUS FairVenue TS2 TESTNET maker bot (mock tokens)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=janus
+WorkingDirectory=/home/janus/janus
+# Paths only (see .env.example). The file itself must be 0600 and owned by janus.
+EnvironmentFile=/home/janus/.janus/janus.env
+ExecStart=/home/janus/venv/bin/python -m janus observe --config /home/janus/janus/config.toml
+# ExecStart=/home/janus/venv/bin/python -m janus live --confirm-testnet --config /home/janus/janus/config.toml
+# SIGTERM runs the graceful shutdown: recover, kill-all, final snapshot.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
