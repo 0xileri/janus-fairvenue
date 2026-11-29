@@ -33,9 +33,9 @@ heavy_widen_ticks_max = 4
 light_tighten_ticks_max = 2
 vol_half_width_multiple = "0"     # P1 dynamic width; 0 = off
 gtc_lifetime_seconds = 90
-reprice_threshold_ticks = 3
-min_requote_seconds = "5"
-behind_best_requote_ticks = 2
+reprice_threshold_ticks = 30      # tuned 2026-11-29 after the trial (spec default 3)
+min_requote_seconds = "20"        # tuned 2026-11-29 (spec default 5)
+behind_best_requote_ticks = 10    # tuned 2026-11-29 (spec default 2)
 
 [exit]
 max_through_mark_bps = "3"        # reduce-only exits may sit this far through the mark

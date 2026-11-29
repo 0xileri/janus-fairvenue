@@ -14,7 +14,10 @@ if [ -e "$INCOMING" ]; then echo "A renewed key is already waiting."; exit 0; fi
 if find "$DL" -maxdepth 1 -type f -name 'fairvenue*.json' | grep -q .; then
   echo "A fairvenue*.json is already in $DL. Move it away first, then run again."; exit 1
 fi
-echo "Open $PAGE, then click Create API key & download JSON. Waiting up to 15 minutes..."
+for opener in "$HOME/.fairvenue-bin/xdg-open" wslview xdg-open; do
+  if command -v "$opener" >/dev/null 2>&1 && "$opener" "$PAGE" >/dev/null 2>&1; then break; fi
+done
+echo "Opened (or open) $PAGE, then click Create API key & download JSON. Waiting up to 15 minutes..."
 for _ in $(seq 1 900); do
   f=$(find "$DL" -maxdepth 1 -type f -name 'fairvenue*.json' | head -1)
   if [ -n "$f" ]; then

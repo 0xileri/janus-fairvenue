@@ -26,6 +26,33 @@ of profitability.
   (`not_wanted`, `restriction_or_kind`, `reprice`, `lp_refresh`). That confirms the two bots
   must not run live together.
 
+## Live trial (2026-11-29, 13:24:37-14:09:42 UTC, default P0 limits)
+
+| Measure | Result |
+| --- | --- |
+| Fills | 0 (maker 0, taker 0). `fv_bot` also had 0 fills in 2 hours, so the book had almost no takers. |
+| Net PnL after fees | 0.00. Equity 1,010 → 1,010, fees 0. |
+| Hourly returns | None complete. The start was 13:24, so there was no valid 13:00 stamp. The 14:00 stamp was taken 3.1 s late. |
+| Final position | 0, no open orders. The shutdown kill-all was accepted. |
+| Errors and refusals | None. All 395 signed actions were accepted, with no `not_placed`, no `outcome_unknown` and no recoveries. 36 entries were held back by JANUS's own command budget and never sent. |
+| Activity | 167 places, 165 cancels, 62 dead man's switch arms, 1 kill-all. That is 8.8 commands a minute. |
+| Signed RTT | p50 3.9 s, p90 4.1 s, max 7.0 s. The docs say admission takes about 1-3 s. |
+| Cancel reasons | 72 reprice, 45 LP refresh, 36 entry restriction (the mark moved through the quote), 12 not wanted. |
+
+**Tuning applied afterwards**, in `config.toml` and `config.example.toml`. The code and spec
+defaults are unchanged.
+
+| Setting | Before | After |
+| --- | --- | --- |
+| `reprice_threshold_ticks` | 3 | 30 |
+| `min_requote_seconds` | 5 | 20 |
+| `behind_best_requote_ticks` | 2 | 10 |
+
+Risk limits are unchanged. JANUS has run continuously since 14:19 UTC under the Windows logon task
+"JANUS Bot" (`deploy/run-janus-wsl.sh live`). In its first 3 minutes it made 24 actions, all
+accepted, 7.9 a minute including startup, with only 2 reprice cancels. Re-measure the command
+rate over a full hour.
+
 ## Completed
 
 | Phase | Item | Where |
@@ -127,8 +154,8 @@ Covered by tests:
 3. **One bot per account.** `fv_bot` currently trades live on the same account. Both bots'
    orders and the position are account-wide. Stop `fv_bot` before running JANUS live, because
    JANUS adopts and manages every working order of the account.
-4. **Short live trial,** only after your explicit go-ahead: `live --confirm-testnet` at default
-   P0 limits, then a 24-hour soak (calendar in spec section 11).
+4. ~~Short live trial~~ (done, see above). Next is a 24-hour soak, which has been running since
+   2026-11-29 14:19 UTC. Renew the key before 2026-11-30 13:18 UTC.
 5. **Fee mode comparison** in practice, then freeze `target_fee_mode`, and enable the change if
    you want it.
 6. **Practice-day `report`,** to decide whether the P1 settings (`vol_half_width_multiple`,
