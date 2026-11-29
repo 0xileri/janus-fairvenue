@@ -162,6 +162,7 @@ class Engine:
         self.validate_key = validate_key
         self.lp_refresh_seen = False
         self.ritual_attempts = 0
+        self.ritual_waits = 0
         self.echo = Echo(cfg)
         self.own = OwnOrders()
         self.sentinel = Sentinel(cfg)
@@ -333,8 +334,7 @@ class Engine:
         if latest.mark is not None:
             intents += plan(self.cfg, quotes, self.own, PlanInputs(
                 mark=latest.mark, ext_bid=self.echo.ext_best_bid, ext_ask=self.echo.ext_best_ask,
-                tick=latest.tick, now_mono=self.clock.mono(), last_change=self.last_change,
-                lp_refresh=getattr(self, "lp_refresh_seen", False)))
+                tick=latest.tick, now_mono=self.clock.mono(), last_change=self.last_change))
         elif self.own.any_working():
             intents.append(Intent(P_EMERGENCY, "kill_all", "no_mark"))
         if d.emergency_ioc and position and abs(position) >= latest.step:
@@ -347,16 +347,25 @@ class Engine:
         return quotes, intents
 
     def ritual_intents(self, d: Decision) -> list[Intent]:
-        """Day-open: apply frozen fee mode / leverage only if allowed, flat and no orders."""
+        """Day-open: set the target fee mode (PNL by default) and, only if opted in, leverage.
+
+        Settings change only when flat with no working orders and admission allows it. If
+        flat but orders are still working, wait a few ticks while OBSERVE cancels them. With
+        a position, finish without touching settings so quoting is never blocked.
+        """
         acct = self.echo.account
         if not self.signed or acct is None or self.ritual_day == day_start(self.clock.wall_ms()):
             return []
         s = self.cfg.settings
         flat, idle = acct.position == 0, not self.own.any_working()
         intents: list[Intent] = []
+        if self.live and flat and not idle and self.ritual_waits < 10:
+            self.ritual_waits += 1
+            return []
         if (self.live and flat and idle and self.settings_enabled is not False
                 and self.ritual_attempts < 2 and d.reasons in (["day_open_ritual"], [])):
-            if s.allow_fee_mode_change and s.target_fee_mode != "keep" and self.fee_mode != s.target_fee_mode:
+            if (s.allow_fee_mode_change and s.target_fee_mode != "keep" and self.fee_mode is not None
+                    and self.fee_mode != s.target_fee_mode):
                 intents.append(Intent(P_SETTINGS, "settings", "day_open_fee_mode",
                                       settings={"type": "fee_mode", "mode": s.target_fee_mode}))
             if (s.allow_leverage_change and s.target_leverage != "keep"
@@ -367,7 +376,7 @@ class Engine:
             self.ritual_attempts += 1
         if not intents and d.reasons in (["day_open_ritual"], []) and self.score.last_equity is not None:
             self.ritual_day = day_start(self.clock.wall_ms())
-            self.ritual_attempts = 0
+            self.ritual_attempts = self.ritual_waits = 0
             self.journal.event("day_open", equity=self.score.day_open, fee_mode=self.fee_mode,
                                leverage=self.leverage, position=acct.position, flat=flat)
             log.info(event("day_open", equity=self.score.day_open, fee_mode=self.fee_mode,

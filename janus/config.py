@@ -51,18 +51,22 @@ class Market:
 @dataclass
 class QuoteCfg:
     size_steps: int = 1
-    min_half_width_ticks: int = 3
-    half_spread_capture: Decimal = Decimal("0.5")
     improve_ticks: int = 1
     entry_min_mark_distance_ticks: int = 1
+    # Hysteresis: a resting entry is cancelled only once it is this many ticks through the
+    # mark (exits: this many ticks past their exit bound). New quotes still use the place cap.
+    restriction_cancel_ticks: int = 3
     inventory_skew_bps: Decimal = Decimal("2")
     heavy_widen_ticks_max: int = 4
     light_tighten_ticks_max: int = 2
     vol_half_width_multiple: Decimal = Decimal("0")
     gtc_lifetime_seconds: int = 90
-    reprice_threshold_ticks: int = 3
-    min_requote_seconds: Decimal = Decimal("5")
-    behind_best_requote_ticks: int = 2
+    # Retention: requote distances are fractions of the live external half-spread,
+    # floored at requote_floor_ticks; discretionary cancels wait min_requote_seconds.
+    reprice_half_spread_fraction: Decimal = Decimal("0.25")
+    behind_half_spread_fraction: Decimal = Decimal("0.25")
+    requote_floor_ticks: int = 50
+    min_requote_seconds: Decimal = Decimal("20")
 
 
 @dataclass
@@ -81,12 +85,11 @@ class Inventory:
 
 @dataclass
 class Flatten:
+    # The last hour_window_seconds of every UTC hour always cancel entries and reduce toward
+    # flat; the last hour_emergency_seconds add a reduce-only IOC at 2+ steps of inventory.
     hour_window_seconds: int = 180
-    hour_min_steps: int = 1
-    hour_risk_usdc: Decimal = Decimal("0.50")
     hour_emergency_seconds: int = 30
     hour_emergency_min_steps: int = 2
-    hour_emergency_cost_multiple: Decimal = Decimal("2")
     day_window_seconds: int = 600
     day_emergency_seconds: int = 60
     vol_lookback_minutes: int = 30
@@ -110,8 +113,10 @@ class Dms:
 
 @dataclass
 class Settings:
-    allow_fee_mode_change: bool = False
-    target_fee_mode: str = "keep"
+    # Day-open ritual: switch to PNL fee mode when flat with no working orders.
+    allow_fee_mode_change: bool = True
+    target_fee_mode: str = "PNL"
+    # Leverage changes only if the user opts in.
     allow_leverage_change: bool = False
     target_leverage: str = "keep"
 
@@ -222,16 +227,17 @@ def validate(cfg: Config) -> None:
     need(cfg.market.response_stale_seconds > cfg.market.poll_seconds,
          "response_stale_seconds must exceed poll_seconds")
     need(q.size_steps >= 1, "quote.size_steps >= 1 (whole lots)")
-    need(q.min_half_width_ticks >= 1, "quote.min_half_width_ticks >= 1")
-    need(Decimal(0) <= q.half_spread_capture <= Decimal(1), "quote.half_spread_capture 0..1")
     need(q.improve_ticks >= 0, "quote.improve_ticks >= 0")
     need(q.entry_min_mark_distance_ticks >= 1, "entries must stay at least 1 tick off the mark")
     need(q.inventory_skew_bps >= 0, "quote.inventory_skew_bps >= 0")
     need(q.heavy_widen_ticks_max >= 0 and q.light_tighten_ticks_max >= 0, "skew ticks >= 0")
     need(q.vol_half_width_multiple >= 0, "quote.vol_half_width_multiple >= 0")
     need(10 <= q.gtc_lifetime_seconds <= 23 * 3600, "quote.gtc_lifetime_seconds 10..82800")
-    need(q.reprice_threshold_ticks >= 1, "quote.reprice_threshold_ticks >= 1")
-    need(q.behind_best_requote_ticks >= 1, "quote.behind_best_requote_ticks >= 1")
+    for name in ("reprice_half_spread_fraction", "behind_half_spread_fraction"):
+        need(Decimal(0) < getattr(q, name) <= Decimal(1), f"quote.{name} must be in (0, 1]")
+    need(q.requote_floor_ticks >= 1, "quote.requote_floor_ticks >= 1")
+    need(1 <= q.restriction_cancel_ticks <= 100, "quote.restriction_cancel_ticks 1..100")
+    need(Decimal(0) <= q.min_requote_seconds <= Decimal(300), "quote.min_requote_seconds 0..300")
     need(Decimal(0) <= e.max_through_mark_bps <= Decimal(20), "exit.max_through_mark_bps 0..20")
     need(1 <= e.ioc_max_slippage_bps <= 100, "exit.ioc_max_slippage_bps 1..100")
     need(15 <= e.one_shot_lifetime_seconds <= 30, "exit.one_shot_lifetime_seconds 15..30")
@@ -240,7 +246,7 @@ def validate(cfg: Config) -> None:
     need(i.margin_buffer_fraction >= 0, "inventory.margin_buffer_fraction >= 0")
     need(f.hour_emergency_seconds < f.hour_window_seconds <= 900, "hour flatten windows")
     need(f.day_emergency_seconds < f.day_window_seconds <= 3600, "day flatten windows")
-    need(f.hour_emergency_min_steps >= 1 and f.hour_min_steps >= 1, "flatten steps >= 1")
+    need(f.hour_emergency_min_steps >= 1, "flatten.hour_emergency_min_steps >= 1")
     need(f.vol_lookback_minutes >= 5, "flatten.vol_lookback_minutes >= 5")
     need(r.hour_loss_stop_usdc > 0 and r.day_loss_stop_usdc > 0, "loss stops must be positive")
     need(3 <= r.max_commands_per_minute <= 30, "risk.max_commands_per_minute 3..30")

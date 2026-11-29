@@ -103,20 +103,29 @@ class States(unittest.TestCase):
         flat = s.evaluate(ctx(now_ms=DAY + DAY_MS - 300_000))
         self.assertEqual(flat.mode, "flat")
 
-    def test_hour_window_is_conditional_on_risk(self):
-        end = DAY + 11 * HOUR_MS - 100_000  # Inside the 180 s window.
+    def test_hour_window_always_reduces_even_when_calm(self):
+        end = DAY + 11 * HOUR_MS - 100_000  # Inside the last 180 s of the hour.
         calm = armed().evaluate(ctx(now_ms=end, position=Decimal("0.001"),
                                     sigma_per_sqrt_s=Decimal("0.000001")))
-        self.assertEqual(calm.state, "QUOTE")  # Risk below 0.50 USDC: keep quoting.
-        wild = armed().evaluate(ctx(now_ms=end, position=Decimal("0.002"),
-                                    sigma_per_sqrt_s=Decimal("0.0002")))
-        self.assertEqual(wild.state, "REDUCE")
-        late = armed().evaluate(ctx(now_ms=DAY + 11 * HOUR_MS - 10_000,
-                                    position=Decimal("0.002"), sigma_per_sqrt_s=Decimal("0.0002")))
-        self.assertTrue(late.emergency_ioc)
-        no_vol = armed().evaluate(ctx(now_ms=end, position=Decimal("0.001"),
-                                      sigma_per_sqrt_s=None))
-        self.assertEqual(no_vol.state, "REDUCE")  # Unknown volatility fails safe.
+        self.assertEqual((calm.state, calm.mode, calm.allow_entries, calm.cancel_entries),
+                         ("REDUCE", "reduce", False, True))  # Never carried through the hour.
+        flat = armed().evaluate(ctx(now_ms=end))
+        self.assertEqual((flat.state, flat.mode, flat.allow_entries), ("REDUCE", "flat", False))
+        self.assertEqual(flat.reasons, ["hour_window"])
+
+    def test_hour_window_emergency_ioc_only_at_two_steps_in_last_30s(self):
+        late = DAY + 11 * HOUR_MS - 10_000
+        one = armed().evaluate(ctx(now_ms=late, position=Decimal("0.001")))
+        self.assertFalse(one.emergency_ioc)
+        two = armed().evaluate(ctx(now_ms=late, position=Decimal("-0.002")))
+        self.assertTrue(two.emergency_ioc)
+        early = armed().evaluate(ctx(now_ms=DAY + 11 * HOUR_MS - 100_000,
+                                     position=Decimal("0.002")))
+        self.assertFalse(early.emergency_ioc)
+
+    def test_quoting_resumes_after_the_hour_boundary(self):
+        after = armed().evaluate(ctx(now_ms=DAY + 11 * HOUR_MS + 5_000))
+        self.assertEqual((after.state, after.allow_entries), ("QUOTE", True))
 
     def test_key_expiry(self):
         now = ctx().now_ms

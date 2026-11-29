@@ -24,18 +24,23 @@ lp_refresh_min_levels = 3
 
 [quote]
 size_steps = 1                    # whole lots of the live step_size
-min_half_width_ticks = 3
-half_spread_capture = "0.5"       # fraction of the external half-spread
-improve_ticks = 1                 # improve the external best by this many ticks, if safe
-entry_min_mark_distance_ticks = 1
-inventory_skew_bps = "2"          # reservation shift at full inventory
-heavy_widen_ticks_max = 4
-light_tighten_ticks_max = 2
-vol_half_width_multiple = "0"     # P1 dynamic width; 0 = off
+improve_ticks = 1                 # join the touch: improve the LP best by 1 tick when that
+                                  # price is strictly on the safe side of the mark
+entry_min_mark_distance_ticks = 1 # place cap: bid <= mark - 1 tick, ask >= mark + 1 tick
+restriction_cancel_ticks = 3      # cancel a resting entry only once it is 3+ ticks through the mark
+inventory_skew_bps = "2"          # reservation shift at full inventory (also caps entries)
+heavy_widen_ticks_max = 4         # heavy side steps back from the touch by up to this
+light_tighten_ticks_max = 2       # light side steps in from the touch by up to this
+vol_half_width_multiple = "0"     # P1 volatility cap around the reservation; 0 = off
 gtc_lifetime_seconds = 90
-reprice_threshold_ticks = 30      # tuned 2026-11-29 after the trial (spec default 3)
-min_requote_seconds = "20"        # tuned 2026-11-29 (spec default 5)
-behind_best_requote_ticks = 10    # tuned 2026-11-29 (spec default 2)
+# Retention: a touch quote (still the best price on its side) is never repriced, and an LP
+# refresh alone never pulls it. Discretionary cancels (behind the best, reprice) need a move
+# of max(requote_floor_ticks, fraction * external half-spread) and wait min_requote_seconds.
+# With a 40 USDC LP spread (200 ticks half-spread) that is 50 ticks, 5 USDC.
+reprice_half_spread_fraction = "0.25"
+behind_half_spread_fraction = "0.25"
+requote_floor_ticks = 50
+min_requote_seconds = "20"
 
 [exit]
 max_through_mark_bps = "3"        # reduce-only exits may sit this far through the mark
@@ -48,12 +53,10 @@ hard_steps = 5
 margin_buffer_fraction = "0.5"
 
 [flatten]
-hour_window_seconds = 180         # conditional hourly reduction window
-hour_min_steps = 1
-hour_risk_usdc = "0.50"           # reduce when 1-sigma next-hour risk reaches this
-hour_emergency_seconds = 30
+hour_window_seconds = 180         # mandatory: last 3 min of every UTC hour cancel entries and
+                                  # reduce toward flat, whatever the estimated volatility
+hour_emergency_seconds = 30       # last 30 s: reduce-only IOC if inventory is still >= 2 steps
 hour_emergency_min_steps = 2
-hour_emergency_cost_multiple = "2"
 day_window_seconds = 600          # mandatory pre-midnight reduction
 day_emergency_seconds = 60
 vol_lookback_minutes = 30
@@ -71,9 +74,12 @@ deadline_seconds = 90
 refresh_seconds = 30
 
 [settings]
-# Off by default: leverage and fee mode change only when the user asks.
-allow_fee_mode_change = false
-target_fee_mode = "keep"          # keep | PNL | FIXED (freeze after the practice comparison)
+# Day-open ritual: at each UTC day open, when flat with no working orders and admission
+# allows settings, JANUS sets the fee mode to PNL if it is not PNL already (one signed
+# account command). Set allow_fee_mode_change = false to leave the fee mode alone.
+allow_fee_mode_change = true
+target_fee_mode = "PNL"           # keep | PNL | FIXED
+# Leverage is never changed unless you opt in here.
 allow_leverage_change = false
 target_leverage = "keep"          # keep | 1..100
 

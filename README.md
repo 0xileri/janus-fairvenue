@@ -22,14 +22,27 @@ public native_market + signed account()
 ```
 
 **Quoting**
-- Fair value is the oracle mark. Each side improves the external best by one tick, but never
-  goes past its fair price.
-- An entry stays at least one tick off the mark. Reduce-only exits may sit up to 3 bps through
-  the mark.
+- Fair value is the oracle mark. Each side **joins the touch**: it improves the LP's best by
+  one tick (`improve_ticks = 1`) whenever that price is strictly on the safe side of the mark
+  (bid below, ask above).
+- The place cap is mark ± 1 tick. If the touch would be unsafe, the quote sits at the cap.
+  Inventory skew steps the heavy side back from the touch and caps entries at the skewed
+  reservation. Reduce-only exits may sit up to 3 bps through the mark.
 - Each quote is one lot (the live `step_size`). The soft and hard caps are 3 and 5 lots.
 
+**Quote retention** (to cut churn, since each signed action takes about 4 s)
+- A touch quote, meaning one that is still the best price on its side, is never repriced. An LP
+  ladder refresh on its own never pulls it.
+- A quote that is behind the external best, or that needs repricing, is cancelled only when:
+  - it has moved at least `max(requote_floor_ticks, fraction × external half-spread)`, with
+    defaults of 50 ticks and 0.25, which is 5 USDC on a 40 USDC LP spread; **and**
+  - at least `min_requote_seconds` (20 s) have passed since that side last changed.
+- Restriction cancels have hysteresis. A resting entry goes only once it is
+  `restriction_cancel_ticks` (3) through the mark, so a one-tick mark wiggle never cancels it.
+
 **Flattening**
-- Hourly reduction depends on position risk against the cost of exiting.
+- The last 3 minutes of **every UTC hour** always cancel entries and reduce toward flat. In
+  the last 30 seconds, a reduce-only IOC fires if inventory is still 2 steps or more.
 - The last 10 minutes of every UTC day always work toward flat.
 
 **Signed-request safety**
@@ -80,7 +93,13 @@ and tested. Run JANUS with
 4. Copy `.env.example` to a 0600 env file that holds paths only, and load it
    (`set -a; . ~/.janus/janus.env; set +a`).
 
-Leverage and fee mode are never changed unless you enable `[settings] allow_*_change`.
+**Fee mode defaults to PNL.** At each UTC day open, JANUS sets the fee mode to PNL with one
+signed account command if it isn't PNL already. It does this only when it is flat with no
+working orders and admission allows settings. To turn this off, set
+`[settings] allow_fee_mode_change = false`.
+
+Leverage never changes unless you opt in with `allow_leverage_change = true` and a
+`target_leverage`.
 
 ## Commands
 

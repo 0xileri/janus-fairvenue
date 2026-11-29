@@ -188,25 +188,53 @@ class Outcomes(EngineCase):
 
 
 class DayOpenAndShutdown(EngineCase):
-    def test_settings_untouched_by_default(self):
+    def fee_actions(self, adapter):
+        return [a for a, _ in adapter.submits if a["type"] == "fee_mode"]
+
+    def test_day_open_sets_pnl_by_default_and_leaves_leverage(self):
+        engine, clock, adapter = self.engine()
+        adapter.fee_mode = "FIXED"
+        run(warm(engine, ticks=3))
+        self.assertEqual(self.fee_actions(adapter), [{"type": "fee_mode", "mode": "PNL"}])
+        self.assertEqual(adapter.fee_mode, "PNL")
+        self.assertNotIn("leverage", adapter.kinds())
+        first_place = adapter.kinds().index("limit")
+        self.assertLess(adapter.kinds().index("fee_mode"), first_place)  # Before any quote.
+
+    def test_no_fee_change_when_already_pnl(self):
         engine, clock, adapter = self.engine()
         run(warm(engine, ticks=3))
-        self.assertNotIn("fee_mode", adapter.kinds())
-        self.assertNotIn("leverage", adapter.kinds())
+        self.assertEqual(self.fee_actions(adapter), [])
 
-    def test_settings_only_when_allowed_and_flat(self):
-        cfg = make_config(self.tmp, settings={"allow_fee_mode_change": True,
-                                              "target_fee_mode": "PNL",
-                                              "allow_leverage_change": True,
-                                              "target_leverage": "1"})
-        engine, clock, adapter = self.engine(cfg=cfg)
-        adapter.position = "0.001"
-        run(warm(engine, ticks=2))
-        self.assertNotIn("fee_mode", adapter.kinds())
-        adapter.position = "0"
-        engine2, _, adapter2 = make_engine(self.tmp, "live", cfg=cfg)
-        run(warm(engine2, ticks=2))
-        self.assertIn("fee_mode", adapter2.kinds())
+    def test_no_fee_change_with_a_position(self):
+        engine, clock, adapter = self.engine()
+        adapter.fee_mode, adapter.position = "FIXED", "0.001"
+        run(warm(engine, ticks=3))
+        self.assertEqual(self.fee_actions(adapter), [])
+        self.assertTrue(engine.ritual_day)  # Ritual finished; quoting is not blocked.
+
+    def test_fee_change_waits_for_working_orders_to_clear(self):
+        from janus.models import OrderView
+        engine, clock, adapter = self.engine()
+        adapter.fee_mode = "FIXED"
+        adapter.orders["0x" + "9" * 64] = OrderView(
+            "0x" + "9" * 64, "resting", BUY, Decimal("58300.0"), Decimal("0.001"), Decimal(0),
+            Decimal("0.001"), clock.wall_ms() + 60_000, True, False)
+        run(warm(engine, ticks=4))
+        kinds = adapter.kinds()
+        self.assertIn("cancel", kinds)
+        self.assertLess(kinds.index("cancel"), kinds.index("fee_mode"))
+
+    def test_fee_change_can_be_disabled_and_leverage_is_opt_in(self):
+        off = make_config(self.tmp, settings={"allow_fee_mode_change": False})
+        engine, clock, adapter = self.engine(cfg=off)
+        adapter.fee_mode = "FIXED"
+        run(warm(engine, ticks=3))
+        self.assertEqual(self.fee_actions(adapter), [])
+        opted = make_config(self.tmp, settings={"allow_leverage_change": True,
+                                                "target_leverage": "1"})
+        engine2, _, adapter2 = make_engine(self.tmp, "live", cfg=opted)
+        run(warm(engine2, ticks=3))
         self.assertIn("leverage", adapter2.kinds())
 
     def test_shutdown_recovers_then_kills_all(self):

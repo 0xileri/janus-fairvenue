@@ -81,18 +81,6 @@ class Sentinel:
 
     # Risk ------------------------------------------------------------------------------
 
-    def hour_risk_usdc(self, c: Context) -> Decimal | None:
-        """One-sigma value change of the position over the next hour."""
-        if c.sigma_per_sqrt_s is None or c.mark is None:
-            return None
-        return abs(c.position) * c.mark * c.sigma_per_sqrt_s * Decimal(3600).sqrt()
-
-    def ioc_cost_usdc(self, c: Context) -> Decimal | None:
-        if c.mark is None or c.ext_half_spread is None:
-            return None
-        slip = c.mark * Decimal(self.cfg.exit.ioc_max_slippage_bps) / Decimal(20000)
-        return abs(c.position) * (c.ext_half_spread + slip + c.taker_fee_rate * c.mark)
-
     def evaluate(self, c: Context) -> Decision:
         d = self._evaluate(c)
         self.state = d.state
@@ -148,20 +136,13 @@ class Sentinel:
                             emergency_ioc=self._ioc_day(c), reasons=["midnight_window"])
         if c.ritual_pending:
             return Decision("OBSERVE", "flat", False, reasons=["day_open_ritual"])
-        # Conditional hourly reduction.
+        # Mandatory hourly reduction: every hour ends flat or reducing, like midnight.
         to_hour_end = seconds_to_hour_end(c.now_ms)
-        if to_hour_end <= f.hour_window_seconds and step_pos >= f.hour_min_steps * c.step:
-            risk = self.hour_risk_usdc(c)
-            if risk is None or risk >= f.hour_risk_usdc:
-                ioc = False
-                cost = self.ioc_cost_usdc(c)
-                if (to_hour_end <= f.hour_emergency_seconds and risk is not None
-                        and cost is not None and step_pos >= f.hour_emergency_min_steps * c.step
-                        and risk >= f.hour_emergency_cost_multiple * cost):
-                    ioc = True
-                return Decision("REDUCE", "reduce", False, cancel_entries=True, emergency_ioc=ioc,
-                                reasons=["hour_window_risk" if risk is not None
-                                         else "hour_window_no_vol"])
+        if to_hour_end <= f.hour_window_seconds:
+            ioc = (to_hour_end <= f.hour_emergency_seconds
+                   and step_pos >= f.hour_emergency_min_steps * c.step)
+            return Decision("REDUCE", "reduce" if step_pos else "flat", False,
+                            cancel_entries=True, emergency_ioc=ioc, reasons=["hour_window"])
         if step_pos >= self.cfg.inventory.soft_steps * c.step:
             return Decision("REDUCE", "reduce", False, reasons=["soft_cap"])
         if c.live and not self.dms_armed(c.now_mono):

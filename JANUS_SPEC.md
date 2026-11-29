@@ -6,6 +6,17 @@ v1.3 is v1.2 with the corrections listed in section 13 applied. If anything here
 the official rules or the pinned SDK source, those win. Section 14 lists every market parameter
 JANUS treats as an assumption to validate.
 
+**v1.3.1 (2026-11-29, after the live trial).** Where these points conflict with sections 6 and 7
+below, they replace them.
+
+| Area | Change |
+| --- | --- |
+| Entry price | Entries join the touch (external best ± `improve_ticks`) when it is strictly on the safe side of the mark. The place cap is mark ± `entry_min_mark_distance_ticks`, and the skewed reservation also caps it. The half-width formula is removed. |
+| Retention | Behind-best and reprice cancels need a move of `max(requote_floor_ticks = 50, 0.25 * external half-spread)` and must wait `min_requote_seconds = 20`. A quote still at the touch is never repriced, and an LP refresh alone never pulls it. |
+| Restriction hysteresis | A resting order is cancelled only once it is `restriction_cancel_ticks = 3` through the mark (exits: past their bound). |
+| Hourly flatten | Mandatory: the last 180 s of every hour cancel entries and reduce toward flat. The IOC in the last 30 s fires at 2+ steps. |
+| Fee mode | PNL by default, set at day open when flat with no working orders. Leverage stays opt-in. |
+
 - Rules: https://fairvenue.xyz/hackathon/rules
 - Key page: https://app.fairvenue.xyz/?setup=api-key#native-agent-key
 - SDK: https://github.com/FairVenue/fairvenue-agent-kit

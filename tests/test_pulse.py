@@ -4,7 +4,7 @@ from decimal import Decimal
 from janus.config import Config
 from janus.models import BUY, SELL, fmt
 from janus.pulse import (OwnOrder, OwnOrders, PlanInputs, QuoteInputs, compute_quotes,
-                         entry_bound, plan)
+                         entry_bound, plan, requote_ticks)
 from janus.models import OrderView, Quote
 
 TICK, STEP = Decimal("0.1"), Decimal("0.001")
@@ -64,23 +64,32 @@ class EntryRestrictions(unittest.TestCase):
         self.assertEqual(compute_quotes(Config(), inputs(ext_ask=None, best_ask=None))[0], {})
         self.assertEqual(compute_quotes(Config(), inputs(mark=None))[0], {})
 
-    def test_half_width_floor_of_three_ticks(self):
+    def test_joins_touch_when_strictly_safe_even_off_mid(self):
+        # Mark below mid: the touch bid is still strictly below the mark, so we join it.
+        book = dict(ext_bid=Decimal("58328.0"), best_bid=Decimal("58328.0"),
+                    ext_ask=Decimal("58352.0"), best_ask=Decimal("58352.0"))
+        quotes, _ = compute_quotes(Config(), inputs(**book))
+        self.assertEqual(quotes[BUY].price, Decimal("58328.1"))
+        self.assertEqual(quotes[SELL].price, Decimal("58351.9"))
+
+    def test_place_cap_is_one_tick_off_the_mark(self):
         tight = inputs(ext_bid=Decimal("58329.8"), best_bid=Decimal("58329.8"),
                        ext_ask=Decimal("58330.2"), best_ask=Decimal("58330.2"))
         quotes, _ = compute_quotes(Config(), tight)
-        self.assertLessEqual(quotes[BUY].price, MARK - 3 * TICK)
-        self.assertGreaterEqual(quotes[SELL].price, MARK + 3 * TICK)
+        self.assertEqual(quotes[BUY].price, MARK - TICK)
+        self.assertEqual(quotes[SELL].price, MARK + TICK)
 
 
 class InventoryAndExits(unittest.TestCase):
     def test_skew_moves_quotes_against_position(self):
-        # Mark below mid, so the fair price (not the external best) binds the bid.
         book = dict(ext_bid=Decimal("58328.0"), best_bid=Decimal("58328.0"),
                     ext_ask=Decimal("58352.0"), best_ask=Decimal("58352.0"))
         flat, _ = compute_quotes(Config(), inputs(**book))
         long, _ = compute_quotes(Config(), inputs(position=Decimal("0.002"), **book))
-        self.assertEqual(flat[BUY].price, Decimal("58324.0"))
-        self.assertLess(long[BUY].price, flat[BUY].price)  # Heavy side widened and skewed.
+        self.assertEqual(flat[BUY].price, Decimal("58328.1"))
+        # Long: the skewed reservation (2 bps * 0.4) caps the bid below the mark-based cap.
+        self.assertEqual(long[BUY].price, Decimal("58325.2"))
+        self.assertLess(long[BUY].price, flat[BUY].price)
 
     def test_soft_cap_quotes_only_reduce_only_exit(self):
         quotes, _ = compute_quotes(Config(), inputs(position=Decimal("0.003")))
@@ -120,39 +129,67 @@ class Retention(unittest.TestCase):
                                         placed, 90, status, seen)
         return orders
 
-    def p(self, now=100.0, last=None, refresh=False):
-        return PlanInputs(MARK, Decimal("58314.6"), Decimal("58354.6"), TICK, now,
-                          last or {BUY: 0.0, SELL: 0.0}, refresh)
+    def p(self, now=100.0, last=None, ext_bid="58314.6", ext_ask="58354.6", mark=MARK):
+        # A 40 USDC LP spread: half-spread 200 ticks, so requote distance max(50, 0.25*200) = 50.
+        return PlanInputs(Decimal(mark), Decimal(ext_bid), Decimal(ext_ask), TICK, now,
+                          last or {BUY: 0.0, SELL: 0.0})
 
-    def test_one_tick_move_does_not_requote(self):
-        desired = {BUY: Quote(BUY, Decimal("58314.8"), STEP, False)}
-        self.assertEqual(plan(Config(), desired, self.own("58314.7"), self.p()), [])
+    def touch(self, ext_bid="58314.6"):
+        return {BUY: Quote(BUY, Decimal(ext_bid) + TICK, STEP, False)}
 
-    def test_threshold_move_requotes_by_cancel_first(self):
-        desired = {BUY: Quote(BUY, Decimal("58314.7"), STEP, False)}
-        intents = plan(Config(), desired, self.own("58310.0"), self.p())
-        self.assertEqual([i.kind for i in intents], ["cancel"])  # Place waits for reconcile.
+    def test_requote_distance_is_quarter_half_spread_with_floor(self):
+        self.assertEqual(requote_ticks(Config(), Decimal("0.25"), self.p()), 50)
+        wide = self.p(ext_bid="58230.0", ext_ask="58430.0")  # 100 USDC half-spread.
+        self.assertEqual(requote_ticks(Config(), Decimal("0.25"), wide), 250)
 
-    def test_min_interval_holds_discretionary_requote(self):
-        desired = {BUY: Quote(BUY, Decimal("58314.7"), STEP, False)}
-        intents = plan(Config(), desired, self.own("58310.0"), self.p(now=100.0,
-                                                                     last={BUY: 98.0}))
-        self.assertEqual(intents, [])
+    def test_touch_quote_survives_lp_refresh(self):
+        # Our bid is the touch. The LP re-lays its ladder lower: we are still best, keep it.
+        lower = self.p(ext_bid="58310.0", ext_ask="58350.0", last={BUY: 0.0})
+        self.assertEqual(plan(Config(), self.touch("58310.0"), self.own("58314.7"), lower), [])
+        # The LP re-lays 1.3 USDC above us: behind by 13 ticks, under 50, keep it.
+        higher = self.p(ext_bid="58316.0", ext_ask="58356.0")
+        self.assertEqual(plan(Config(), self.touch("58316.0"), self.own("58314.7"), higher), [])
+
+    def test_quarter_half_spread_behind_cancelled_after_min_interval(self):
+        moved = dict(ext_bid="58320.0", ext_ask="58360.0")  # LP best now 53 ticks above us.
+        early = plan(Config(), self.touch("58320.0"), self.own("58314.7"),
+                     self.p(now=100.0, last={BUY: 90.0}, **moved))
+        self.assertEqual(early, [])  # Only 10 s since the last change on this side.
+        late = plan(Config(), self.touch("58320.0"), self.own("58314.7"),
+                    self.p(now=100.0, last={BUY: 75.0}, **moved))
+        self.assertEqual([(i.kind, i.reason) for i in late], [("cancel", "behind_best")])
+
+    def test_one_tick_mark_wiggle_does_not_cancel(self):
+        for mark in ("58329.9", "58330.1"):
+            intents = plan(Config(), self.touch(), self.own("58314.7"), self.p(mark=mark))
+            self.assertEqual(intents, [])
+
+    def test_restriction_hysteresis_at_the_cap(self):
+        # Placed legally at the cap (mark - 1 tick). The mark then wiggles down.
+        bid = self.own("58329.9")
+        for mark, cancelled in (("58329.9", False), ("58329.7", False), ("58329.6", True)):
+            intents = plan(Config(), self.touch(), bid, self.p(mark=mark, last={BUY: 99.0}))
+            reasons = [i.reason for i in intents if i.kind == "cancel"]
+            self.assertEqual(reasons == ["restriction_or_kind"], cancelled, mark)
+        ask = self.own("58330.1", side=SELL)
+        desired = {SELL: Quote(SELL, Decimal("58354.5"), STEP, False)}
+        kept = plan(Config(), desired, ask, self.p(mark="58330.3", last={SELL: 99.0}))
+        self.assertEqual(kept, [])  # Through the mark by 2 ticks: kept.
+        gone = plan(Config(), desired, ask, self.p(mark="58330.4", last={SELL: 99.0}))
+        self.assertEqual([i.reason for i in gone], ["restriction_or_kind"])
+
+    def test_restriction_cancel_distance_is_configurable(self):
+        from janus.config import from_dict
+        strict = from_dict({"quote": {"restriction_cancel_ticks": 1}})
+        intents = plan(strict, self.touch(), self.own("58329.9"), self.p(mark="58329.8"))
+        self.assertEqual([i.reason for i in intents], ["restriction_or_kind"])
 
     def test_unsafe_order_replaced_immediately(self):
         desired = {BUY: Quote(BUY, Decimal("58300.0"), STEP, False)}
-        intents = plan(Config(), desired, self.own("58335.0"),  # Above the mark.
+        intents = plan(Config(), desired, self.own("58335.0"),  # 50 ticks above the mark.
                        self.p(now=100.0, last={BUY: 99.9}))
         self.assertEqual(intents[0].kind, "cancel")
         self.assertEqual(intents[0].reason, "restriction_or_kind")
-
-    def test_lp_refresh_requotes_only_when_left_behind(self):
-        desired = {BUY: Quote(BUY, Decimal("58314.7"), STEP, False)}
-        behind = plan(Config(), desired, self.own("58314.4"), self.p(refresh=True,
-                                                                     last={BUY: 99.0}))
-        self.assertEqual([i.reason for i in behind], ["lp_refresh"])
-        level = plan(Config(), desired, self.own("58314.7"), self.p(refresh=True))
-        self.assertEqual(level, [])
 
     def test_no_duplicate_while_unconfirmed_or_pending(self):
         desired = {BUY: Quote(BUY, Decimal("58314.7"), STEP, False)}

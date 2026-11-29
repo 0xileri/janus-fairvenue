@@ -56,7 +56,7 @@ def snapshot(clock: FakeClock, mark: str | None = "58330.0", bid: str | None = "
 def account(clock: FakeClock, market: MarketSnapshot, position: str = "0", wallet: str = "1000",
             orders: list[OrderView] | None = None, fills: list[FillView] | None = None,
             entry: str | None = None, realized: str = "0", fill_count: int | None = None,
-            truncated: bool = False) -> AccountState:
+            truncated: bool = False, fee_mode: str = "FIXED", leverage: str = "10") -> AccountState:
     fills = fills or []
     return AccountState(
         received_mono=clock.mono(), observed_ms=clock.wall_ms(), funded=True,
@@ -65,7 +65,7 @@ def account(clock: FakeClock, market: MarketSnapshot, position: str = "0", walle
         reserved_margin=Decimal(0), locked_margin=Decimal(0), orders=orders or [], fills=fills,
         trading_enabled=True, admission="open", order_count=len(orders or []),
         fill_count=len(fills) if fill_count is None else fill_count, fills_truncated=truncated,
-        market=copy.copy(market), fee_mode="FIXED", leverage=Decimal("10"),
+        market=copy.copy(market), fee_mode=fee_mode, leverage=Decimal(leverage),
         account_settings_enabled=True)
 
 
@@ -109,6 +109,8 @@ class FakeAdapter:
         self.market_kwargs: dict[str, Any] = {}
         self.log: list[str] = []
         self.fill_on_cancel: str | None = None  # Simulate a fill that beats the cancel.
+        # Already PNL by default so most tests see no day-open settings command.
+        self.fee_mode, self.leverage = "PNL", "10"
 
     def has_pending(self) -> bool:
         return self.pending
@@ -123,7 +125,8 @@ class FakeAdapter:
         return account(self.clock, market, self.position, self.wallet,
                        [o for o in self.orders.values()], list(self.fills),
                        fill_count=self.fill_count, truncated=self.truncated,
-                       entry=self.mark if Decimal(self.position) else None)
+                       entry=self.mark if Decimal(self.position) else None,
+                       fee_mode=self.fee_mode, leverage=self.leverage)
 
     async def submit(self, action: dict[str, Any], lifetime_ms: int) -> Outcome:
         assert not self.pending, "signed while an original was pending"
@@ -152,6 +155,10 @@ class FakeAdapter:
                 self.fill_on_cancel = None
             elif order is not None:
                 order.status = "canceled"
+        elif action["type"] == "fee_mode":
+            self.fee_mode = action["mode"]
+        elif action["type"] == "leverage":
+            self.leverage = action["leverage"]
         elif action["type"] == "kill_all":
             for order in self.orders.values():
                 order.status = "killed"

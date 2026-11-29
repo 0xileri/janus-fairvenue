@@ -115,10 +115,18 @@ class QuoteInputs:
     paused_sides: set[str] = field(default_factory=set)
 
 
-def entry_bound(cfg: Config, side: str, mark: Decimal, tick: Decimal) -> Decimal:
-    """Most aggressive entry price allowed: at least N ticks off the mark."""
+def entry_bound(cfg: Config, side: str, mark: Decimal, tick: Decimal,
+                reservation: Decimal | None = None) -> Decimal:
+    """Place cap for entries: at least N ticks off the mark (and off the skewed reservation).
+
+    A bid stays strictly below both the mark and the reservation, an ask strictly above.
+    """
     distance = cfg.quote.entry_min_mark_distance_ticks * tick
-    return floor_to(mark - distance, tick) if side == BUY else ceil_to(mark + distance, tick)
+    if side == BUY:
+        anchor = mark if reservation is None else min(mark, reservation)
+        return floor_to(anchor - distance, tick)
+    anchor = mark if reservation is None else max(mark, reservation)
+    return ceil_to(anchor + distance, tick)
 
 
 def exit_bound(cfg: Config, side: str, mark: Decimal, tick: Decimal) -> Decimal:
@@ -139,16 +147,12 @@ def compute_quotes(cfg: Config, x: QuoteInputs) -> tuple[dict[str, Quote], list[
     soft = cfg.inventory.soft_steps * step
     ratio = max(Decimal(-1), min(Decimal(1), x.position / hard))
     reservation = x.mark * (1 - q.inventory_skew_bps * ratio / Decimal(10000))
-    ext_half = (x.ext_ask - x.ext_bid) / 2
-    vol_term = Decimal(0)
-    if x.sigma_per_sqrt_s is not None and q.vol_half_width_multiple:
-        vol_term = q.vol_half_width_multiple * x.sigma_per_sqrt_s * Decimal(60).sqrt() * x.mark
-    half = max(q.min_half_width_ticks * tick, q.half_spread_capture * ext_half, vol_term)
     heavy = BUY if x.position > 0 else SELL if x.position < 0 else None
     widen = math.ceil(q.heavy_widen_ticks_max * abs(ratio))
     tighten = math.floor(q.light_tighten_ticks_max * abs(ratio))
 
-    def adj(side: str) -> int:
+    def away(side: str) -> int:
+        """Ticks to step back from the touch: heavy side and adverse sides further away."""
         ticks = x.adverse_ticks.get(side, 0)
         if heavy == side:
             ticks += widen
@@ -156,10 +160,14 @@ def compute_quotes(cfg: Config, x: QuoteInputs) -> tuple[dict[str, Quote], list[
             ticks -= tighten
         return ticks
 
-    bid_fair = floor_to(reservation - half - adj(BUY) * tick, tick)
-    ask_fair = ceil_to(reservation + half + adj(SELL) * tick, tick)
-    prices = {BUY: min(x.ext_bid + q.improve_ticks * tick, bid_fair),
-              SELL: max(x.ext_ask - q.improve_ticks * tick, ask_fair)}
+    # Join the touch: improve the external best by improve_ticks. _entry_quote keeps it
+    # strictly on the safe side of the mark (and of the skewed reservation).
+    prices = {BUY: x.ext_bid + (q.improve_ticks - away(BUY)) * tick,
+              SELL: x.ext_ask - (q.improve_ticks - away(SELL)) * tick}
+    if x.sigma_per_sqrt_s is not None and q.vol_half_width_multiple:
+        vol_half = q.vol_half_width_multiple * x.sigma_per_sqrt_s * Decimal(60).sqrt() * x.mark
+        prices[BUY] = min(prices[BUY], floor_to(reservation - vol_half, tick))
+        prices[SELL] = max(prices[SELL], ceil_to(reservation + vol_half, tick))
     reducing = opposite(heavy) if heavy else None
     exits_only = x.mode == "reduce" or abs(x.position) >= soft
     quotes: dict[str, Quote] = {}
@@ -173,7 +181,7 @@ def compute_quotes(cfg: Config, x: QuoteInputs) -> tuple[dict[str, Quote], list[
             notes.append(f"{side}_no_entry_{x.mode}")
             continue
         else:
-            quote = _entry_quote(cfg, x, side, prices[side], size, hard)
+            quote = _entry_quote(cfg, x, side, prices[side], size, hard, reservation)
         if quote is None:
             notes.append(f"{side}_skipped")
         else:
@@ -187,9 +195,9 @@ def compute_quotes(cfg: Config, x: QuoteInputs) -> tuple[dict[str, Quote], list[
 
 
 def _entry_quote(cfg: Config, x: QuoteInputs, side: str, price: Decimal, size: Decimal,
-                 hard: Decimal) -> Quote | None:
+                 hard: Decimal, reservation: Decimal) -> Quote | None:
     tick = x.tick
-    bound = entry_bound(cfg, side, x.mark, tick)  # type: ignore[arg-type]
+    bound = entry_bound(cfg, side, x.mark, tick, reservation)  # type: ignore[arg-type]
     if side == BUY:
         if x.position + x.working_buy + size > hard:
             return None
@@ -239,19 +247,52 @@ class PlanInputs:
     tick: Decimal
     now_mono: float
     last_change: dict[str, float]
-    lp_refresh: bool = False
     hard_cancel: bool = False
 
 
+def requote_ticks(cfg: Config, fraction: Decimal, p: PlanInputs) -> Decimal:
+    """Requote distance: a fraction of the live external half-spread, floored in ticks."""
+    floor = Decimal(cfg.quote.requote_floor_ticks)
+    if p.ext_bid is None or p.ext_ask is None:
+        return floor
+    half_spread_ticks = (p.ext_ask - p.ext_bid) / 2 / p.tick
+    return max(floor, fraction * half_spread_ticks)
+
+
+def at_touch(order: OwnOrder, p: PlanInputs) -> bool:
+    """Our order is still the best price on its side (no external order beats it)."""
+    if order.side == BUY:
+        return p.ext_bid is None or order.price >= p.ext_bid
+    return p.ext_ask is None or order.price <= p.ext_ask
+
+
 def violates(cfg: Config, order: OwnOrder, mark: Decimal, tick: Decimal) -> bool:
-    """A working order that breaks its hard restriction (entry or exit bound)."""
-    bound = (exit_bound if order.reduce_only else entry_bound)(cfg, order.side, mark, tick)
-    return order.price > bound if order.side == BUY else order.price < bound
+    """A resting order to cancel for its restriction, with hysteresis.
+
+    Entries: at least ``restriction_cancel_ticks`` through the mark (a bid that far above
+    it, an ask that far below). Exits: that far past their exit bound. The place cap for
+    new quotes stays at mark +/- ``entry_min_mark_distance_ticks``, so a one-tick mark
+    wiggle never cancels a quote that was placed legally.
+    """
+    margin = cfg.quote.restriction_cancel_ticks * tick
+    anchor = exit_bound(cfg, order.side, mark, tick) if order.reduce_only else mark
+    if order.side == BUY:
+        return order.price - anchor >= margin
+    return anchor - order.price >= margin
 
 
 def plan(cfg: Config, desired: dict[str, Quote], own: OwnOrders, p: PlanInputs) -> list[Intent]:
+    """Cancels and places toward ``desired``, with retention.
+
+    Immediate (risk): hard cancel, side not wanted, wrong reduce-only kind, restriction
+    breach, duplicates. Discretionary, only after ``min_requote_seconds`` on that side:
+    behind the external best, or a reprice, each by at least ``requote_ticks``. A quote
+    that is still the best price on its side is never repriced.
+    """
     intents: list[Intent] = []
     q = cfg.quote
+    reprice = requote_ticks(cfg, q.reprice_half_spread_fraction, p)
+    behind_by = requote_ticks(cfg, q.behind_half_spread_fraction, p)
     for side in SIDES:
         target = desired.get(side)
         orders = sorted(own.by_side(side), key=lambda o: o.price, reverse=side == BUY)
@@ -279,15 +320,16 @@ def plan(cfg: Config, desired: dict[str, Quote], own: OwnOrders, p: PlanInputs) 
                                       order_id=order.order_id))
                 cancelled = True
                 continue
-            moved = abs(order.price - target.price) / p.tick >= q.reprice_threshold_ticks
             idle = p.now_mono - p.last_change.get(side, -1e9) >= float(q.min_requote_seconds)
-            behind = p.lp_refresh and (
+            behind = (
                 (side == BUY and p.ext_bid is not None
-                 and order.price <= p.ext_bid - q.behind_best_requote_ticks * p.tick)
+                 and order.price <= p.ext_bid - behind_by * p.tick)
                 or (side == SELL and p.ext_ask is not None
-                    and order.price >= p.ext_ask + q.behind_best_requote_ticks * p.tick))
-            if behind or (moved and idle):
-                intents.append(Intent(P_CANCEL, "cancel", "lp_refresh" if behind else "reprice",
+                    and order.price >= p.ext_ask + behind_by * p.tick))
+            moved = (not at_touch(order, p)
+                     and abs(order.price - target.price) / p.tick >= reprice)
+            if idle and (behind or moved):
+                intents.append(Intent(P_CANCEL, "cancel", "behind_best" if behind else "reprice",
                                       side=side, order_id=order.order_id))
                 cancelled = True
             else:

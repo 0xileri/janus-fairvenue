@@ -48,6 +48,18 @@ defaults are unchanged.
 | `min_requote_seconds` | 5 | 20 |
 | `behind_best_requote_ticks` | 2 | 10 |
 
+**Superseded the same day (spec v1.3.1)** by spread-relative retention, whose code defaults now
+match `config.example.toml`:
+- `reprice_half_spread_fraction` and `behind_half_spread_fraction` = 0.25;
+- `requote_floor_ticks` = 50;
+- `min_requote_seconds` = 20;
+- `restriction_cancel_ticks` = 3;
+- touch quotes are kept through LP refreshes;
+- the hourly flatten is mandatory;
+- day-open fee mode is PNL by default.
+
+86 offline tests pass. The running process keeps the code it started with until it restarts.
+
 Risk limits are unchanged. JANUS has run continuously since 14:19 UTC under the Windows logon task
 "JANUS Bot" (`deploy/run-janus-wsl.sh live`). In its first 3 minutes it made 24 actions, all
 accepted, 7.9 a minute including startup, with only 2 reprice cancels. Re-measure the command
