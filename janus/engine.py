@@ -127,6 +127,11 @@ class Executor:
             if outcome.status == "outcome_unknown":
                 self.blocked = True
                 break
+            if outcome.status == "failed" and outcome.reason in ("busy", "deadline"):
+                # The SDK is still finishing an earlier call (a timed-out one keeps running
+                # for up to 15 s) and refuses every call until then. Nothing was signed.
+                # Stop the batch; the next tick rebuilds it from a fresh read.
+                break
             if outcome.status == "not_placed" and outcome.reason == "rate_limited":
                 wait = self.backoff_s * random.uniform(0.5, 1.0)
                 self.backoff_until = self.clock.mono() + wait
@@ -183,6 +188,7 @@ class Engine:
         self.last_quote_tick: float | None = None
         self.public_backoff_until = 0.0
         self.decision: Decision | None = None
+        self.expiry_noted = False
 
     @property
     def signed(self) -> bool:
@@ -191,6 +197,11 @@ class Engine:
     @property
     def live(self) -> bool:
         return self.mode in ("live", "flatten")
+
+    def key_expired(self) -> bool:
+        """True once the signing key has expired: it can neither read the account nor sign."""
+        expires = getattr(self.adapter, "expires_at_ms", None) if self.signed else None
+        return expires is not None and self.clock.wall_ms() >= expires
 
     # Reads ---------------------------------------------------------------------------
 
@@ -224,6 +235,8 @@ class Engine:
             self.lp_refresh_seen = True
 
     async def reconcile(self) -> AccountState | None:
+        if self.key_expired():
+            return None  # A read with an expired key can only fail.
         now = self.clock.mono()
         with_context = now - self.last_context >= float(self.cfg.market.context_refresh_seconds)
         try:
@@ -417,6 +430,8 @@ class Engine:
         if (self.cfg.state_dir / "STOP").exists():
             self.stop.set()
             return TickResult(None, {}, [], [])
+        if self.key_expired():
+            return await self._expired_tick()
         await self.poll_public()
         if not self.signed:
             d = self.sentinel.evaluate(self.context())
@@ -432,12 +447,19 @@ class Engine:
             await self.rotate_key()
             return TickResult(None, {}, [], [])
         now = self.clock.mono()
+        read_failed = False
         if self.dirty or now - self.last_account >= float(self.cfg.market.account_reconcile_seconds):
-            await self.reconcile()
+            read_failed = await self.reconcile() is None
         self.autopsy.on_tick()
         self._account_quote_time()
         d = self.sentinel.evaluate(self.context())
         self.decision = d
+        if read_failed and self.live:
+            # The account view is stale, and after a read deadline the SDK refuses every
+            # call as busy until the old read finishes. Sign nothing this tick: the next
+            # tick reads again, and the dead man's switch covers working orders meanwhile.
+            self.lp_refresh_seen = False
+            return TickResult(d, {}, [], [])
         quotes, intents = self.build_intents(d)
         if self.mode == "dry_run":
             log.info(event("would", state=d.state, reasons=d.reasons,
@@ -451,7 +473,9 @@ class Engine:
             return TickResult(d, quotes, intents, [])
         signed = await self._execute(intents, latest)
         if any(i.kind == "cancel" and o.took_effect for i, o in signed) and not self.executor.blocked:
-            await self.reconcile()  # Cancel/fill races: re-read before placing again.
+            if await self.reconcile() is None:  # Cancel/fill races: re-read before placing again.
+                self.lp_refresh_seen = False  # No fresh read: place nothing this tick.
+                return TickResult(d, quotes, intents, signed)
             d = self.sentinel.evaluate(self.context())
             quotes, intents = self.build_intents(d)
             intents = [i for i in intents if i.kind == "place"]
@@ -459,6 +483,26 @@ class Engine:
             signed += await self._execute(intents, latest)
         self.lp_refresh_seen = False
         return TickResult(d, quotes, intents, signed)
+
+    async def _expired_tick(self) -> TickResult:
+        """The key has expired: no reads and no actions, only a wait for the renewed key.
+
+        Exact-original recovery is the one exception, because a pending original locks all
+        signing and blocks the swap. The sentinel already stopped new actions 90 s before
+        expiry, and orders placed before that have expired, so the swap skips kill_all.
+        """
+        self.sentinel.state = "STOPPED"
+        if not self.expiry_noted:
+            self.expiry_noted = True
+            self.journal.event("key_expired", agent=getattr(self.adapter, "agent", None),
+                               expires_at_ms=self.adapter.expires_at_ms)
+            log.warning(event("key_expired", agent=getattr(self.adapter, "agent", None),
+                              action="waiting for a renewed key"))
+        if self.adapter.has_pending():
+            await self.recover()
+        elif self.live and self.paths is not None and self.paths.incoming.exists():
+            await self.rotate_key()
+        return TickResult(None, {}, [], [])
 
     async def _execute(self, intents: list[Intent], latest: Any) -> list[tuple[Intent, Outcome]]:
         assert self.executor is not None
@@ -537,11 +581,12 @@ class Engine:
         self.executor.adapter = self.adapter
         self.sentinel.dms_armed_mono = None
         self.dirty = True
+        self.expiry_noted = False
         self.journal.event("key_rotated", agent=public["agent"], expires_at_ms=public["expires_at_ms"])
         log.info(event("key_rotated", agent=public["agent"]))
 
     async def _kill_all(self, reason: str) -> Outcome | None:
-        if self.executor is None or self.adapter.has_pending():
+        if self.executor is None or self.adapter.has_pending() or self.key_expired():
             return None
         latest = self.echo.latest()
         tick = latest.tick if latest else Decimal("0.1")

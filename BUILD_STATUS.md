@@ -60,6 +60,32 @@ match `config.example.toml`:
 
 86 offline tests pass. The running process keeps the code it started with until it restarts.
 
+## Six-hour run and outage (29 Nov to 4 Dec)
+
+- **6 hours from 14:57 UTC on 29 Nov, v1.3.1, 1 lot:**
+  - 0 fills, PnL 0, max position 0.
+  - 5.7 commands a minute while running.
+  - BUY at the top of the book 70% of quoted time, SELL 65%.
+  - 4 `outcome_unknown`, each resolved by `recover_original()` with nothing resent.
+  - JANUS ran for only 3.5 of the 6 hours, because the PC went into Modern Standby. The 18:00
+    hour stamp was lost.
+- **27 `busy` refusals** in that run. Each followed a timed-out account read: the SDK keeps a
+  timed-out call running and refuses every other call until it ends.
+- **From 30 Nov 05:38 UTC,** after a long standby, every signed call failed with `unavailable`,
+  even though the key was still valid. The cause is unknown.
+- **The key expired at 13:18 UTC on 30 Nov.** After a restart on 3 Dec, JANUS kept reading the
+  account with the expired key, about 12,000 failed reads a day.
+- **4 Dec, 12:18 UTC:**
+  - The key was renewed. JANUS swapped in-process, set PNL again (the account had gone back to
+    FIXED) and quoted again.
+  - Sleep on AC was set to never.
+- **Fixed in v1.3.2:**
+  - no signing in a tick whose account read failed;
+  - `busy` or `deadline` ends the batch;
+  - an expired key makes no reads or actions and only waits for the renewed key.
+
+  91 offline tests pass.
+
 Risk limits are unchanged. JANUS has run continuously since 14:19 UTC under the Windows logon task
 "JANUS Bot" (`deploy/run-janus-wsl.sh live`). In its first 3 minutes it made 24 actions, all
 accepted, 7.9 a minute including startup, with only 2 reprice cancels. Re-measure the command
@@ -88,7 +114,7 @@ rate over a full hour.
 
 ## Test results
 
-- `python -m unittest discover -s tests -t .`: **78 tests, OK**, in WSL Ubuntu with Python 3.12.16.
+- `python -m unittest discover -s tests -t .`: **91 tests, OK** (v1.3.2), in WSL Ubuntu with Python 3.12.16.
 - Offline simulation (fake exchange, static book, 3 minutes):
   - 12 commands in total, 4 per minute: a dead man's switch refresh every 30 s, plus one quote
     per side each time the old one expired;

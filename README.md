@@ -135,13 +135,19 @@ dies. It never closes positions: for that, use `flatten`.
 ## Daily key renewal
 
 TS2 keys expire 24 hours after creation and can't be extended. JANUS stops new risk 5 minutes
-before expiry. To renew, run `deploy/renew-key.sh [downloads_dir]` and click **Create API key &
-download JSON**. The script moves the new key owner-only to the incoming path. Within a few
-seconds, JANUS:
+before expiry. Once the key has expired, JANUS makes no reads or actions. It journals
+`key_expired` once and waits for a renewed key. To renew, run `deploy/renew-key.sh
+[downloads_dir]` and click **Create API key & download JSON**. The script moves the new key
+owner-only to the incoming path. Within a few seconds, JANUS:
 1. resolves any pending original;
-2. kills its orders;
+2. kills its orders (skipped if the old key has already expired, since it can't sign);
 3. retires the old key to `keys/retired/`, keeping its custody folder;
 4. carries on with the new key.
+
+**Failed reads.** If an account read fails, JANUS signs nothing that tick and reads again on
+the next one. After a read deadline, the SDK refuses every call as `busy` for up to 15 s. A
+`busy` or `deadline` refusal also ends the current batch, because nothing was signed and the
+rest would be refused too.
 
 On a VPS, download the key on your own computer and copy it with `scp` to the incoming path.
 

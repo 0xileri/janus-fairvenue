@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from janus.config import SecretPaths
-from janus.models import BUY, P_REDUCE, SELL, Intent, Outcome
+from janus.models import BUY, P_CANCEL, P_DMS, P_REDUCE, SELL, Intent, Outcome
 from janus.scoring import DAY_MS
 
 from tests.fakes import FakeAdapter, FakeClock, make_config, make_engine, warm
@@ -290,6 +290,88 @@ class DayOpenAndShutdown(EngineCase):
         self.assertFalse((keys / "incoming.json").exists())
         self.assertEqual((keys / "key.json").read_text(), "old")
         self.assertEqual(adapter.submits, [])
+
+
+class BusyAndExpiredKey(EngineCase):
+    """The 2026-11-30 outage: busy refusals after read deadlines, then an expired key."""
+
+    def events(self, engine, kind):
+        return engine.journal.rows("SELECT data FROM events WHERE kind = ?", (kind,))
+
+    def test_busy_or_deadline_refusal_stops_the_batch(self):
+        for reason in ("busy", "deadline"):
+            with self.subTest(reason=reason):
+                engine, clock, adapter = self.engine()
+                adapter.outcomes.append(Outcome("failed", reason))
+                intents = [Intent(P_DMS, "dms", "heartbeat"),
+                           Intent(P_CANCEL, "cancel", "not_wanted", side=BUY, order_id="0x" + "1" * 64),
+                           Intent(P_CANCEL, "cancel", "not_wanted", side=SELL, order_id="0x" + "2" * 64)]
+                run(engine.executor.run(intents, Decimal("0.1"), Decimal("0.001"), lambda _: True))
+                self.assertEqual(adapter.kinds(), ["dead_man_switch"])
+
+    def test_failed_account_read_signs_nothing_that_tick(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        self.assertTrue(engine.own.any_working())
+        clock.advance(31)  # Heartbeat due, account view stale: this tick would sign.
+        adapter.fail_account = "deadline"
+        count = len(adapter.submits)
+        run(engine.tick())
+        self.assertEqual(adapter.submits[count:], [])
+        self.assertTrue(self.events(engine, "account_read_failed"))
+        adapter.fail_account = None
+        run(engine.tick())  # Reads again, then signs.
+        self.assertIn("dead_man_switch", adapter.kinds()[count:])
+
+    def test_expired_key_reads_and_signs_nothing(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        adapter.expires_at_ms = clock.wall_ms() + 1_000
+        clock.advance(2)
+        adapter.log.clear()
+        count, public_calls = len(adapter.submits), engine.public.calls
+        run(warm(engine, ticks=5, seconds=6))
+        self.assertEqual(adapter.log, [])  # No account reads, no signed actions.
+        self.assertEqual(len(adapter.submits), count)
+        self.assertEqual(engine.public.calls, public_calls)
+        self.assertEqual(engine.sentinel.state, "STOPPED")
+        self.assertEqual(len(self.events(engine, "key_expired")), 1)  # Journaled once.
+
+    def test_expired_key_waits_for_incoming_then_swaps_without_kill_all(self):
+        keys = Path(self.tmp) / "keys"
+        keys.mkdir()
+        (keys / "key.json").write_text("old")
+        paths = SecretPaths(keys / "key.json", keys / "incoming.json", keys / "pins.json",
+                            Path(self.tmp) / "custody")
+        clock = FakeClock()
+        old = FakeAdapter(clock)
+        old.expires_at_ms = clock.wall_ms() - 1
+        fresh = FakeAdapter(clock)
+        engine, clock, adapter = self.engine(
+            clock=clock, adapter=old, paths=paths, reopen=lambda p: fresh,
+            validate_key=lambda p, k: {"agent": "b" * 16, "expires_at_ms": fresh.expires_at_ms})
+        run(warm(engine, ticks=3))
+        self.assertIs(engine.adapter, old)
+        (keys / "incoming.json").write_text("new")
+        run(engine.tick())
+        self.assertEqual(old.submits, [])  # An expired key cannot kill_all; nothing tried.
+        self.assertEqual(old.log, [])
+        self.assertTrue(old.closed)
+        self.assertIs(engine.adapter, fresh)
+        self.assertEqual((keys / "key.json").read_text(), "new")
+        run(engine.tick())
+        self.assertIn("account", fresh.log)  # The renewed key reads again.
+
+    def test_shutdown_with_expired_key_signs_nothing(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        adapter.expires_at_ms = clock.wall_ms() - 1
+        adapter.log.clear()
+        count = len(adapter.submits)
+        run(engine.shutdown())
+        self.assertEqual(adapter.log, [])
+        self.assertEqual(len(adapter.submits), count)
+        self.assertTrue(adapter.closed)
 
 
 if __name__ == "__main__":

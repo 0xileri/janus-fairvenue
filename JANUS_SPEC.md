@@ -17,6 +17,14 @@ below, they replace them.
 | Hourly flatten | Mandatory: the last 180 s of every hour cancel entries and reduce toward flat. The IOC in the last 30 s fires at 2+ steps. |
 | Fee mode | PNL by default, set at day open when flat with no working orders. Leverage stays opt-in. |
 
+**v1.3.2 (2026-12-04, after the 30 Nov outage).** Two fixes:
+
+| Area | Change |
+| --- | --- |
+| Failed account read | When an account read fails (including the re-read after a cancel), JANUS signs nothing that tick. After a read deadline the SDK keeps the old call running for up to 15 s and refuses every call as `busy`, and the account view is stale anyway. The next tick reads again. The dead man's switch covers working orders meanwhile. |
+| Busy refusal | A `failed` result with reason `busy` or `deadline` ends the batch. Nothing was signed, and every later intent would be refused the same way. |
+| Expired key | Once `expires_at_ms` passes, JANUS makes no public reads, account reads or actions. It journals `key_expired` once and waits for the incoming key. The only exception is exact-original recovery. The swap skips kill_all, because an expired key cannot sign, and orders older than the 90 s stop have already expired. |
+
 - Rules: https://fairvenue.xyz/hackathon/rules
 - Key page: https://app.fairvenue.xyz/?setup=api-key#native-agent-key
 - SDK: https://github.com/FairVenue/fairvenue-agent-kit
@@ -105,11 +113,13 @@ is never recreated. Folders are never deleted. Rules that always hold:
 `max_expiry_ms` equals `expires_at_ms`, so a key cannot be extended. JANUS stops new risk 5
 minutes before its key expires. It swaps in a renewed key when one appears at the incoming path:
 1. Resolve any pending original under the old key.
-2. Kill all orders.
+2. Kill all orders (skipped once the old key has expired, since it can no longer sign).
 3. Retire the old key file, keeping its custody folder.
 4. Reopen on the new key.
 
 A refused incoming key (from another season or deployment) is set aside. The current key stays.
+Once the key has expired, JANUS makes no reads or actions and only waits for the incoming key
+(v1.3.2).
 
 ## 3. Native API rules
 
