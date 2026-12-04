@@ -153,18 +153,28 @@ the next one. After a read deadline, the SDK refuses every call as `busy` for up
 `busy` or `deadline` refusal also ends the current batch, because nothing was signed and the
 rest would be refused too.
 
-On a VPS, download the key on your own computer and copy it with `scp` to the incoming path.
+On a VPS, run `deploy/renew-key-remote.sh HOST` in WSL on the computer whose browser downloads
+the key. It streams the new key over SSH into the server's incoming path, owner-only, and
+deletes the download. Use `--first` for the server's very first key.
 
 ## Deploy on a Linux VPS
 
-1. Create a `janus` user, then install as above into `/home/janus/venv` and
-   `/home/janus/janus`.
-2. Keep `/home/janus/.janus` at 0700 and `/home/janus/.janus/janus.env` at 0600.
-3. Run `sudo cp deploy/janus.service.example /etc/systemd/system/janus.service`, then
-   `sudo systemctl enable --now janus`. The unit **defaults to observe**. Going live is an
-   explicit edit of `ExecStart`.
-4. Keep the clock synchronized (`timedatectl`). Hour stamps and dead man's switch deadlines use
-   the wall clock.
+Ubuntu 24.04 with IPv4, ideally in the venue's region. With the server's SSH key on the PC:
+
+1. **Prepare the server** (as root, once). This runs `deploy/vps-bootstrap.sh`, which turns on
+   UTC time sync, SSH keys only, a firewall with SSH only, 1 GB swap and a `janus` user without
+   sudo, and installs the pinned SDK into `/home/janus/venv` after checking the pins' SHA-256:
+   `ssh -i ~/.ssh/janus_tokyo root@HOST 'cat >/root/vps-bootstrap.sh && bash /root/vps-bootstrap.sh' < deploy/vps-bootstrap.sh`
+   On AWS (Lightsail, EC2) log in as `ubuntu` and use `sudo bash` instead (see the script's header).
+2. **Install JANUS**: `deploy/vps-install.sh HOST` (on AWS: `JANUS_ADMIN=ubuntu deploy/vps-install.sh HOST`). It copies the committed HEAD as a git bundle,
+   plus the local `config.toml`, runs the tests on the server and writes a paths-only
+   `~/.janus/janus.env` (0600). The first time, it also installs `janus.service`, which
+   **starts in observe mode**. Later runs never replace or restart an existing unit.
+3. **Key**: `deploy/renew-key-remote.sh HOST --first`, then check it with
+   `python -m janus dry-run --config config.toml --once` on the server.
+4. **Go live** only after stopping every other JANUS on the same account. Edit `ExecStart` in
+   `/etc/systemd/system/janus.service` to the live line, then run
+   `systemctl daemon-reload && systemctl restart janus` as root.
 
 ## Files
 

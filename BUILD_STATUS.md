@@ -89,7 +89,7 @@ match `config.example.toml`:
 ## No-fill investigation (4 Dec)
 
 - The server keeps only the latest 50 public prints. On 4 Dec they spanned 3 Dec 07:40 to
-  4 Dec 15:05 UTC: about 10 taker orders in 31 hours, each sweeping several 0.001 levels.
+  4 Dec 15:05 UTC: 17 taker orders in 31 hours, in 4 bursts, each sweeping 1 to 5 levels of 0.001.
 - JANUS was down for every one of them: on 3 Dec the key had expired, and signed calls were
   failing after the 30 Nov outage. On 4 Dec, from 14:12 to 15:05, the PC was asleep on battery.
 - 4 of the 7 prints on 4 Dec paid 16 to 98 USDC through the mark, so a JANUS quote at the touch
@@ -101,10 +101,20 @@ match `config.example.toml`:
 - **v1.3.3** journals every public print with where JANUS stood (`trades` table, `status`,
   `report`). Quoting is unchanged. 97 offline tests pass.
 
-Risk limits are unchanged. JANUS has run continuously since 14:19 UTC under the Windows logon task
-"JANUS Bot" (`deploy/run-janus-wsl.sh live`). In its first 3 minutes it made 24 actions, all
-accepted, 7.9 a minute including startup, with only 2 reprice cancels. Re-measure the command
-rate over a full hour.
+## Moved to a server (4 Dec)
+
+- The PC lost whole hours to sleep, and a closed lid, power cut or network drop would still stop
+  it. Tokyo (the venue's region) is blocked on the AWS project, so JANUS now runs on an AWS
+  Lightsail server in Stockholm: 1 GB, Ubuntu 24.04, static IPv4, firewall with SSH only.
+- New scripts: `deploy/vps-bootstrap.sh` (server setup and pinned SDK), `deploy/vps-install.sh`
+  (code as a git bundle, tests on the server, systemd unit in observe mode),
+  `deploy/renew-key-remote.sh` (daily key over SSH, never opened) and `deploy/remote-status.sh`
+  (read-only status, reports and logs).
+- Measured from the server: 259 ms round trip and 1.02 s per public read, against 402 ms and
+  1.62 s from the PC. A signed dry run passed with the server's own key.
+- Switchover at 23:06-23:07 UTC: the Windows task "JANUS Bot" was disabled, the PC copy stopped
+  cleanly (kill-all accepted, flat, 0 working orders), and the server went live. Signed actions
+  now take a median of 2.69 s, against 3.89 s from the PC. Risk limits are unchanged.
 
 ## Completed
 
@@ -126,6 +136,7 @@ rate over a full hour.
 | P1 | Volatility half-width (off by default), asymmetric inventory skew, retention rules, LP refresh detection, fill intensity, markouts at 5/15/30/60 s, adverse-side widening and pause, bounded adaptive size (off by default) | `echo.py`, `pulse.py`, `autopsy.py` |
 | P2 | Microstructure, execution reliability, PNL vs FIXED fee comparison, reproducible Markdown report | `janus/autopsy.py` |
 | Ops | `README.md`, `config.example.toml`, `.env.example`, `.gitignore`, systemd unit (defaults to observe), `deploy/renew-key.sh` | |
+| Ops | VPS setup, install, remote key renewal and read-only remote status | `deploy/vps-*.sh`, `deploy/renew-key-remote.sh`, `deploy/remote-status.sh` |
 
 ## Test results
 
@@ -201,8 +212,8 @@ Covered by tests:
 
 ## Pending (needs you, or a live session)
 
-1. ~~A key for JANUS~~ (done 2026-11-29). Renew it daily with `deploy/renew-key.sh
-   /mnt/c/Users/HP/Downloads`. It expires 2026-11-30 13:18 UTC.
+1. ~~A key for JANUS~~ (done 2026-11-29). Since the move to the server, renew it daily from the
+   PC with `deploy/renew-key-remote.sh HOST` (not `renew-key.sh`, which renews the PC copy).
 2. ~~Signed dry-run~~ (done, see above).
 3. **One bot per account.** `fv_bot` currently trades live on the same account. Both bots'
    orders and the position are account-wide. Stop `fv_bot` before running JANUS live, because
