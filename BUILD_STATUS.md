@@ -86,6 +86,21 @@ match `config.example.toml`:
 
   91 offline tests pass.
 
+## No-fill investigation (4 Dec)
+
+- The server keeps only the latest 50 public prints. On 4 Dec they spanned 3 Dec 07:40 to
+  4 Dec 15:05 UTC: about 10 taker orders in 31 hours, each sweeping several 0.001 levels.
+- JANUS was down for every one of them: on 3 Dec the key had expired, and signed calls were
+  failing after the 30 Nov outage. On 4 Dec, from 14:12 to 15:05, the PC was asleep on battery.
+- 4 of the 7 prints on 4 Dec paid 16 to 98 USDC through the mark, so a JANUS quote at the touch
+  would have filled. The other 3 bought below the mark from the lagging LP ladder, which JANUS
+  never matches.
+- Since the 16:13 restart, the LP ladder was at or through the mark in 37% of reads and missing
+  in 11%. The mark moved a median 54 USDC a minute, and 24% of JANUS entries were at or through
+  the mark by the next read.
+- **v1.3.3** journals every public print with where JANUS stood (`trades` table, `status`,
+  `report`). Quoting is unchanged. 97 offline tests pass.
+
 Risk limits are unchanged. JANUS has run continuously since 14:19 UTC under the Windows logon task
 "JANUS Bot" (`deploy/run-janus-wsl.sh live`). In its first 3 minutes it made 24 actions, all
 accepted, 7.9 a minute including startup, with only 2 reprice cancels. Re-measure the command
@@ -114,7 +129,7 @@ rate over a full hour.
 
 ## Test results
 
-- `python -m unittest discover -s tests -t .`: **91 tests, OK** (v1.3.2), in WSL Ubuntu with Python 3.12.16.
+- `python -m unittest discover -s tests -t .`: **97 tests, OK** (v1.3.3), in WSL Ubuntu with Python 3.12.16.
 - Offline simulation (fake exchange, static book, 3 minutes):
   - 12 commands in total, 4 per minute: a dead man's switch refresh every 30 s, plus one quote
     per side each time the old one expired;

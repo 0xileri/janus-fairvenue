@@ -17,6 +17,7 @@ from typing import Any
 
 from . import __version__
 from .config import API_ORIGIN, Config, ConfigError, load, require_approval, secret_paths
+from .autopsy import trade_summary
 from .journal import Journal
 from .scoring import DAY_MS, day_start, day_stats, volumes
 
@@ -186,6 +187,7 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
     print(f"  today: stamps {stats.stamps}/25, returns {len(stats.returns)}/24, "
           f"maker {vol['maker']:.2f} USDC, taker {vol['taker']:.2f} USDC, fills {len(fills)}")
     print(f"  provisional Sharpe pop/sample: {stats.sharpe_pop} / {stats.sharpe_sample}")
+    print(f"  public trades today: {trade_summary(journal, day_start(now), now + 1).line()}")
     for ts, kind, data in events:
         print(f"  {datetime.fromtimestamp(ts / 1000, timezone.utc):%H:%M:%S}Z {kind} {data[:120]}")
     return 0

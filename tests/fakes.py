@@ -10,7 +10,8 @@ from typing import Any
 
 from janus.config import Config
 from janus.journal import Journal
-from janus.models import AccountState, FillView, Level, MarketSnapshot, OrderView, Outcome
+from janus.models import (AccountState, FillView, Level, MarketSnapshot, OrderView, Outcome,
+                          PublicTrade)
 
 T0 = 1_796_000_000_000 + 60_000  # A wall time 1 minute after an hour boundary... adjusted below.
 T0 = T0 - T0 % 3_600_000 + 20 * 60_000  # 20 minutes into an hour, mid-day.
@@ -38,7 +39,8 @@ def levels(*pairs: tuple[str, str]) -> list[Level]:
 
 def snapshot(clock: FakeClock, mark: str | None = "58330.0", bid: str | None = "58314.6",
              ask: str | None = "58354.6", mark_age_s: float = 1.0, source: str = "public",
-             admission_open: bool = True, reasons: list[str] | None = None) -> MarketSnapshot:
+             admission_open: bool = True, reasons: list[str] | None = None,
+             trades: list[PublicTrade] | None = None) -> MarketSnapshot:
     server = clock.wall_ms()
     bids = [Level(Decimal(bid) - Decimal(i), Decimal("0.001")) for i in range(5)] if bid else []
     asks = [Level(Decimal(ask) + Decimal(i), Decimal("0.001")) for i in range(5)] if ask else []
@@ -50,7 +52,8 @@ def snapshot(clock: FakeClock, mark: str | None = "58330.0", bid: str | None = "
                           fees={"fixed_maker_rate": Decimal("0.00003"),
                                 "fixed_taker_rate": Decimal("0.00012"),
                                 "pnl_base_rate": Decimal("0.02"),
-                                "pnl_taker_surcharge_rate": Decimal("0.04")})
+                                "pnl_taker_surcharge_rate": Decimal("0.04")},
+                          trades=list(trades or []))
 
 
 def account(clock: FakeClock, market: MarketSnapshot, position: str = "0", wallet: str = "1000",

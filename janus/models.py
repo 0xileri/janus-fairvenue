@@ -54,6 +54,21 @@ class Level:
     quantity: Decimal
 
 
+# Where JANUS stood on the maker side of a public print, best first (see Engine._judge_trade).
+TRADE_VERDICTS = ("reached", "behind", "no_quote", "blind", "not_running")
+
+
+@dataclass(frozen=True)
+class PublicTrade:
+    """One public print. ``taker_side`` took liquidity; ``at_ms`` is the server's time."""
+
+    trade_id: str
+    at_ms: int
+    taker_side: str
+    price: Decimal
+    quantity: Decimal
+
+
 @dataclass
 class MarketSnapshot:
     """One market read. ``received_mono`` is local; the ``*_ms`` times are the server's."""
@@ -71,6 +86,7 @@ class MarketSnapshot:
     admission_open: bool = True
     admission_reasons: list[str] = field(default_factory=list)
     fees: dict[str, Decimal] = field(default_factory=dict)
+    trades: list[PublicTrade] = field(default_factory=list)  # Newest first, public reads only.
 
     @property
     def best_bid(self) -> Decimal | None:

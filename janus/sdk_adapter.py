@@ -21,7 +21,8 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .config import CONFIG_HASH, PINS_SHA256, SETTLEMENT, SecretPaths
-from .models import AccountState, FillView, Level, MarketSnapshot, Outcome, OrderView
+from .models import (SIDES, AccountState, FillView, Level, MarketSnapshot, Outcome, OrderView,
+                     PublicTrade)
 
 NOT_PLACED = ("rejected", "invalid_request", "admission_closed", "rate_limited")
 TERMINAL = ("accepted", "rejected", "not_placed", "not_settled")
@@ -106,7 +107,23 @@ def parse_public_market(raw: dict[str, Any], mono: float, wall_ms: int) -> Marke
         bids=_levels(raw.get("bids") or []), asks=_levels(raw.get("asks") or []),
         tick=Decimal(str(rules["tick_size"])), step=Decimal(str(rules["step_size"])),
         admission_open=bool(admission.get("open")),
-        admission_reasons=list(admission.get("reasons") or []), fees=fees)
+        admission_reasons=list(admission.get("reasons") or []), fees=fees,
+        trades=parse_trades(raw.get("trades") or []))
+
+
+def parse_trades(rows: list[Any]) -> list[PublicTrade]:
+    """Public prints (the server keeps the latest 50). A malformed row is skipped, never fatal."""
+    out = []
+    for row in rows:
+        try:
+            side = row["side"]  # The taker's side.
+            if side not in SIDES:
+                continue
+            out.append(PublicTrade(str(row["trade_id"]), int(row["timestamp_ms"]), side,
+                                   Decimal(str(row["price"])), Decimal(str(row["quantity"]))))
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            continue
+    return out
 
 
 # Signed account view ----------------------------------------------------------------

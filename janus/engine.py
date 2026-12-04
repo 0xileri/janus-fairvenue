@@ -21,13 +21,16 @@ from .config import Config, SecretPaths, as_public_dict
 from .echo import Echo
 from .journal import Journal, redact
 from .models import (BUY, P_DMS, P_EMERGENCY, P_REDUCE, P_SETTINGS, SELL, SIDES, AccountState,
-                     Intent, Outcome, Quote, fmt, opposite)
+                     Intent, Outcome, PublicTrade, Quote, fmt, opposite)
 from .pulse import OwnOrders, PlanInputs, QuoteInputs, compute_quotes, plan
 from .scoring import Scorebook, day_start
 from .sentinel import Context, Decision, Sentinel, entry_invariants
 
 log = logging.getLogger("janus")
 RECOVERY_TERMINAL = ("accepted", "rejected", "not_placed", "not_settled", "nothing_pending")
+# A print more than this long after the last good public read happened while JANUS was not
+# watching (PC asleep, reads failing): its quote state then is unknown.
+BLIND_GAP_MS = 30_000
 
 
 class Clock:
@@ -189,6 +192,13 @@ class Engine:
         self.public_backoff_until = 0.0
         self.decision: Decision | None = None
         self.expiry_noted = False
+        # Public prints: our best working price per side each time it changes (local wall
+        # time), so each new print can be judged against where JANUS stood when it happened.
+        self.started_wall_ms = self.clock.wall_ms()
+        self.quote_trail: deque[tuple[int, Decimal | None, Decimal | None]] = deque(maxlen=4000)
+        self.trade_ids: set[str] = set()
+        self.last_public_ok_ms: int | None = None
+        self._note_quotes()
 
     @property
     def signed(self) -> bool:
@@ -222,9 +232,55 @@ class Engine:
             return
         info = self.echo.on_market(snap, self.own.own_levels())
         self._journal_market(snap, info)
+        self._note_trades(snap)
+        self.last_public_ok_ms = snap.received_wall_ms
         if snap.fees and snap.fees != getattr(self, "last_fees", None):
             self.last_fees = snap.fees
             self.journal.event("fee_schedule", **{k: str(v) for k, v in snap.fees.items()})
+
+    def _note_quotes(self) -> None:
+        """Remember our best working price per side whenever it changes."""
+        working = [o for o in self.own.orders.values() if o.status != "cancel_sent"]
+        bid = max((o.price for o in working if o.side == BUY), default=None)
+        ask = min((o.price for o in working if o.side == SELL), default=None)
+        if not self.quote_trail or self.quote_trail[-1][1:] != (bid, ask):
+            self.quote_trail.append((self.clock.wall_ms(), bid, ask))
+
+    def _note_trades(self, snap: Any) -> None:
+        """Journal each new public print once, with where JANUS stood when it happened."""
+        current = set()
+        for trade in snap.trades:
+            current.add(trade.trade_id)
+            if trade.trade_id in self.trade_ids:
+                continue
+            verdict, ours = self._judge_trade(trade)
+            if self.journal.trade(trade, snap.received_wall_ms, verdict, ours, snap.mark) \
+                    and verdict != "not_running":
+                log.info(event("public_trade", taker=trade.taker_side, price=trade.price,
+                               quantity=trade.quantity, verdict=verdict, ours=ours))
+        self.trade_ids = current
+
+    def _judge_trade(self, trade: PublicTrade) -> tuple[str, Decimal | None]:
+        """Where JANUS stood on the maker side of one print.
+
+        ``reached``: we had an order there and the taker's price reached it. ``behind``: we
+        had one, but the taker filled at better prices. ``no_quote``: none on that side.
+        ``blind``: JANUS was not reading the market then. ``not_running``: before this
+        process started. Our state is the one we knew locally, so it lags the book by up to
+        one signed round trip, and local and server clocks may differ by a second or so.
+        """
+        if trade.at_ms < self.started_wall_ms:
+            return "not_running", None
+        if self.last_public_ok_ms is not None and trade.at_ms > self.last_public_ok_ms + BLIND_GAP_MS:
+            return "blind", None
+        state = next((entry for entry in reversed(self.quote_trail) if entry[0] <= trade.at_ms), None)
+        if state is None:
+            return "not_running", None
+        ours = state[2] if trade.taker_side == BUY else state[1]
+        if ours is None:
+            return "no_quote", None
+        reached = trade.price >= ours if trade.taker_side == BUY else trade.price <= ours
+        return ("reached" if reached else "behind"), ours
 
     def _journal_market(self, snap: Any, info: dict[str, Any]) -> None:
         self.journal.market(snap.received_wall_ms, snap.source, snap.mark, snap.best_bid,
@@ -254,6 +310,7 @@ class Engine:
             acct.account_settings_enabled = self.settings_enabled
         for note in self.own.reconcile(acct.orders, now, self.cfg.quote.gtc_lifetime_seconds):
             self.journal.event("order", note=note)
+        self._note_quotes()
         info = self.echo.on_account(acct, self.own.own_levels())
         self._journal_market(acct.market, info)
         new_fills = [f for f in acct.fills if self.journal.fill(f, self.fee_mode)]
@@ -533,6 +590,7 @@ class Engine:
                 self.own.cancel_sent(order_id)
         elif intent.kind == "settings":
             self.last_context = -1e9  # Read the context again to confirm.
+        self._note_quotes()
 
     def _account_quote_time(self) -> None:
         now = self.clock.mono()

@@ -25,6 +25,14 @@ below, they replace them.
 | Busy refusal | A `failed` result with reason `busy` or `deadline` ends the batch. Nothing was signed, and every later intent would be refused the same way. |
 | Expired key | Once `expires_at_ms` passes, JANUS makes no public reads, account reads or actions. It journals `key_expired` once and waits for the incoming key. The only exception is exact-original recovery. The swap skips kill_all, because an expired key cannot sign, and orders older than the 90 s stop have already expired. |
 
+**v1.3.3 (2026-12-04, after the no-fill investigation).** Measurement only. Quoting and risk
+are unchanged.
+
+| Area | Change |
+| --- | --- |
+| Public trade log | Each public read parses the latest prints (the server keeps 50). Each new print is journaled once in `trades` with a verdict for where JANUS stood on the maker side when it happened. `reached`: JANUS's best working order on that side was at or inside the taker's price. `behind`: the taker filled at better prices. `no_quote`: no order on that side. `blind`: the print came more than 30 s after the last good public read (PC asleep, reads failing). `not_running`: before this process started. JANUS's side comes from its own order state at each change, so it lags the book by up to one signed round trip. |
+| Status and report | `status` shows today's prints and taker orders by verdict. `report` adds a "Public trades" section. Prints with the same time and taker side count as one taker order. |
+
 - Rules: https://fairvenue.xyz/hackathon/rules
 - Key page: https://app.fairvenue.xyz/?setup=api-key#native-agent-key
 - SDK: https://github.com/FairVenue/fairvenue-agent-kit
@@ -473,6 +481,7 @@ critical write halts new exposure.
 - requests: action, side, price, quantity, lifetime, outcome, reason, round-trip time;
 - ACKs, rejects and recoveries;
 - fills: role, fee, settlement state;
+- public prints, each with where JANUS stood on the maker side (v1.3.3);
 - markouts;
 - equity samples and boundary stamps;
 - fee mode at day open;

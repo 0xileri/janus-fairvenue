@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS boundaries(hour_ms INTEGER PRIMARY KEY, sampled_ms IN
   equity TEXT, flow_since_prev TEXT);
 CREATE TABLE IF NOT EXISTS flows(ts_ms INTEGER, amount TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS quoting(ts_ms INTEGER, side TEXT, seconds REAL, at_top INTEGER);
+CREATE TABLE IF NOT EXISTS trades(trade_id TEXT PRIMARY KEY, at_ms INTEGER, taker_side TEXT,
+  price TEXT, quantity TEXT, seen_ms INTEGER, verdict TEXT, our_price TEXT, mark TEXT);
 """
 
 
@@ -135,6 +137,20 @@ class Journal:
 
     def quoting(self, ts_ms: int, side: str, seconds: float, at_top: bool) -> bool:
         return self._write("INSERT INTO quoting VALUES(?,?,?,?)", (ts_ms, side, seconds, int(at_top)))
+
+    def trade(self, trade: Any, seen_ms: int, verdict: str, our_price: Decimal | None,
+              mark: Decimal | None) -> bool:
+        """Insert a public print once. Returns True only for a print not seen before."""
+        try:
+            cursor = self.db.execute(
+                "INSERT OR IGNORE INTO trades VALUES(?,?,?,?,?,?,?,?,?)",
+                (trade.trade_id, trade.at_ms, trade.taker_side, str(trade.price),
+                 str(trade.quantity), seen_ms, verdict,
+                 None if our_price is None else str(our_price), None if mark is None else str(mark)))
+            return cursor.rowcount == 1
+        except sqlite3.Error:
+            self.healthy = False
+            return False
 
     # Readers ----------------------------------------------------------------------
 

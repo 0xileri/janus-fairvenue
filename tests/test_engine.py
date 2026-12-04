@@ -4,9 +4,11 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
+from janus.autopsy import trade_summary
 from janus.config import SecretPaths
-from janus.models import BUY, P_CANCEL, P_DMS, P_REDUCE, SELL, Intent, Outcome
+from janus.models import BUY, P_CANCEL, P_DMS, P_REDUCE, SELL, Intent, Outcome, PublicTrade
 from janus.scoring import DAY_MS
+from janus.sdk_adapter import parse_trades
 
 from tests.fakes import FakeAdapter, FakeClock, make_config, make_engine, warm
 
@@ -372,6 +374,87 @@ class BusyAndExpiredKey(EngineCase):
         self.assertEqual(adapter.log, [])
         self.assertEqual(len(adapter.submits), count)
         self.assertTrue(adapter.closed)
+
+
+def tprint(trade_id, at_ms, side, price, quantity="0.001"):
+    return PublicTrade(str(trade_id), at_ms, side, Decimal(price), Decimal(quantity))
+
+
+class PublicTrades(EngineCase):
+    """Each public print is journaled once, with where JANUS stood when it happened."""
+
+    def verdicts(self, engine):
+        return {tid: (verdict, ours) for tid, verdict, ours in engine.journal.rows(
+            "SELECT trade_id, verdict, our_price FROM trades")}
+
+    def quoted(self):
+        engine, clock, adapter = self.engine()
+        run(warm(engine, ticks=3))
+        bid = max(o.price for o in engine.own.by_side(BUY))
+        ask = min(o.price for o in engine.own.by_side(SELL))
+        return engine, clock, adapter, bid, ask
+
+    def test_parse_trades_keeps_valid_rows_and_skips_malformed_ones(self):
+        rows = [
+            {"trade_id": "7", "timestamp_ms": "1796396739760", "side": "BUY", "price": "51214.4",
+             "quantity": "0.001"},
+            {"trade_id": "8", "timestamp_ms": "1", "side": "HOLD", "price": "1", "quantity": "1"},
+            {"trade_id": "9", "timestamp_ms": "1", "side": "SELL", "price": "abc", "quantity": "1"},
+            {"trade_id": "10", "side": "SELL", "price": "1", "quantity": "1"},
+            "not a row",
+        ]
+        self.assertEqual(parse_trades(rows), [tprint(7, 1796396739760, BUY, "51214.4")])
+
+    def test_reached_behind_against_our_resting_orders(self):
+        engine, clock, _, bid, ask = self.quoted()
+        at = clock.wall_ms() - 500
+        engine.public.kwargs["trades"] = [
+            tprint(1, at, BUY, str(ask)),               # Lifted our ask: reached.
+            tprint(2, at, BUY, str(ask - Decimal("0.5"))),  # Filled a better ask: behind.
+            tprint(3, at, SELL, str(bid - Decimal("1"))),   # Swept through our bid: reached.
+        ]
+        run(warm(engine, ticks=1))
+        self.assertEqual(self.verdicts(engine), {"1": ("reached", str(ask)),
+                                                 "2": ("behind", str(ask)),
+                                                 "3": ("reached", str(bid))})
+
+    def test_no_quote_when_janus_has_no_order_on_the_maker_side(self):
+        engine, clock, _ = self.engine("observe")
+        run(warm(engine, ticks=2))
+        engine.public.kwargs["trades"] = [tprint(1, clock.wall_ms() - 500, BUY, "58360.0")]
+        run(warm(engine, ticks=1))
+        self.assertEqual(self.verdicts(engine), {"1": ("no_quote", None)})
+
+    def test_prints_before_start_and_while_not_reading(self):
+        engine, clock, _, bid, ask = self.quoted()
+        clock.advance(60)  # Asleep: no ticks, no reads.
+        engine.public.kwargs["trades"] = [
+            tprint(1, engine.started_wall_ms - 1000, BUY, str(ask)),
+            tprint(2, clock.wall_ms() - 10_000, BUY, str(ask)),  # 50 s after the last good read.
+        ]
+        run(warm(engine, ticks=1))
+        self.assertEqual(self.verdicts(engine), {"1": ("not_running", None), "2": ("blind", None)})
+
+    def test_each_print_is_journaled_once_with_its_first_verdict(self):
+        engine, clock, _, bid, ask = self.quoted()
+        engine.public.kwargs["trades"] = [tprint(1, clock.wall_ms() - 500, BUY, str(ask))]
+        run(warm(engine, ticks=3))
+        engine.own.orders.clear()  # Even if our state changes later, the first verdict stays.
+        run(warm(engine, ticks=2))
+        self.assertEqual(engine.journal.rows("SELECT COUNT(*) FROM trades")[0][0], 1)
+        self.assertEqual(self.verdicts(engine)["1"][0], "reached")
+
+    def test_summary_groups_a_sweep_into_one_taker_order(self):
+        engine, clock, _ = self.engine("observe")
+        at = clock.wall_ms()
+        for trade, verdict in ((tprint(1, at, BUY, "100", "0.001"), "reached"),
+                               (tprint(2, at, BUY, "101", "0.002"), "behind"),
+                               (tprint(3, at + 5, SELL, "99", "0.001"), "blind")):
+            engine.journal.trade(trade, at, verdict, None, None)
+        summary = trade_summary(engine.journal, at, at + 10)
+        self.assertEqual(summary.prints, 3)
+        self.assertEqual(summary.orders, {"reached": 1, "blind": 1})
+        self.assertEqual(summary.notional, Decimal("0.401"))
 
 
 if __name__ == "__main__":

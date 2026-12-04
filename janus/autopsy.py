@@ -14,10 +14,41 @@ from decimal import Decimal
 from typing import Any
 
 from .config import Config
-from .models import BUY, SELL, SIDES, FillView, sign
+from .models import BUY, SELL, SIDES, TRADE_VERDICTS, FillView, sign
 from .scoring import DAY_MS, day_stats, volumes
 
 HORIZONS = (5, 15, 30, 60)
+
+
+@dataclass
+class TradeSummary:
+    prints: int
+    notional: Decimal
+    orders: dict[str, int]  # Taker orders by where JANUS stood (its best verdict among the prints).
+
+    def line(self) -> str:
+        total = sum(self.orders.values())
+        return (f"{self.prints} prints, {total} taker orders, {self.notional:.2f} USDC ("
+                + ", ".join(f"{v} {self.orders.get(v, 0)}" for v in TRADE_VERDICTS) + ")")
+
+
+def trade_summary(journal: Any, start_ms: int, end_ms: int) -> TradeSummary:
+    """Venue-wide public prints in a window. Prints that share a time and taker side are one
+    taker order (one market order sweeping several levels)."""
+    rows = journal.rows("SELECT at_ms, taker_side, price, quantity, verdict FROM trades "
+                        "WHERE at_ms >= ? AND at_ms < ?", (start_ms, end_ms))
+    rank = {v: i for i, v in enumerate(TRADE_VERDICTS)}
+    best: dict[tuple[int, str], str] = {}
+    notional = Decimal(0)
+    for at_ms, side, price, quantity, verdict in rows:
+        notional += Decimal(price) * Decimal(quantity)
+        key = (at_ms, side)
+        if key not in best or rank.get(verdict, 99) < rank.get(best[key], 99):
+            best[key] = verdict
+    orders: dict[str, int] = {}
+    for verdict in best.values():
+        orders[verdict] = orders.get(verdict, 0) + 1
+    return TradeSummary(len(rows), notional, orders)
 
 
 class Autopsy:
@@ -206,6 +237,7 @@ def build_report(journal: Any, day_ms: int, fees: dict[str, Decimal] | None = No
                          (day_ms, end))
     quoting = journal.rows("SELECT side, SUM(seconds), SUM(at_top * seconds) FROM quoting WHERE "
                            "ts_ms >= ? AND ts_ms < ? GROUP BY side", (day_ms, end))
+    trades = trade_summary(journal, day_ms, end)
 
     def num(value: Decimal | None, places: int = 6) -> str:
         return "n/a" if value is None else f"{value:.{places}f}"
@@ -241,6 +273,12 @@ def build_report(journal: Any, day_ms: int, fees: dict[str, Decimal] | None = No
         f"{_pct(intervals, 0.5)}/{_pct(intervals, 0.9)}",
         "- Quoting time per side (s, at top of book): " + ", ".join(
             f"{side} {total:.0f} ({top or 0:.0f})" for side, total, top in quoting), "",
+        "## Public trades (venue-wide)", "",
+        f"- {trades.line()}",
+        "- Per taker order, where JANUS stood on the maker side: `reached` (its order was at or "
+        "inside the taker's price), `behind` (the taker filled at better prices), `no_quote`, "
+        "`blind` (JANUS was not reading the market), `not_running`. Judged from JANUS's own "
+        "order state, which lags the book by up to one signed round trip.", "",
         "## Markouts (signed bps, positive = favourable)", "",
         *[f"- {h}s: n={len(v)}, mean {statistics.fmean(v):.2f}, median {statistics.median(v):.2f}"
           for h, v in sorted(by_h.items())], "",

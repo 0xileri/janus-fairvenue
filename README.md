@@ -109,7 +109,7 @@ python -m janus dry-run --config config.toml --once    # signed reads, prints wo
 python -m janus dry-run --config config.toml           # same, looping; never signs an action
 python -m janus live    --config config.toml --confirm-testnet [--flatten-on-stop]
 python -m janus flatten --config config.toml --confirm-testnet
-python -m janus status  --config config.toml           # local journal, no secrets
+python -m janus status  --config config.toml           # local journal, no secrets, today's public trades
 python -m janus report  --config config.toml --day 2026-12-10
 python -m unittest discover -s tests -t .
 ```
@@ -119,6 +119,10 @@ python -m unittest discover -s tests -t .
 - `live` starts in recovery and reconciliation, never straight into quoting.
 - `report` writes reproducible Markdown to `~/.janus/reports/`, for a possible
   `[Hackathon analysis]` issue. JANUS never opens issues itself.
+- **Public trades.** JANUS journals every venue trade it sees, with where its own quote stood
+  on the maker side: `reached`, `behind`, `no_quote`, `blind` (it wasn't reading the market) or
+  `not_running`. Use this to see why a trade didn't fill JANUS. `status` and `report` count
+  them by taker order.
 
 ## Stop
 
