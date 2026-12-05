@@ -102,7 +102,11 @@ class Risk:
     max_commands_per_minute: int = 10
     backoff_start_seconds: Decimal = Decimal("3")
     backoff_cap_seconds: Decimal = Decimal("60")
-    key_expiry_margin_seconds: int = 300
+    # Quote until this long before the key expires, then cancel entries and go flat. All
+    # signing stops 90 s before expiry whatever this says.
+    key_expiry_margin_seconds: int = 120
+    # Warn in the log, journal and status from this long before the key expires.
+    key_warn_minutes: int = 180
 
 
 @dataclass
@@ -251,7 +255,8 @@ def validate(cfg: Config) -> None:
     need(r.hour_loss_stop_usdc > 0 and r.day_loss_stop_usdc > 0, "loss stops must be positive")
     need(3 <= r.max_commands_per_minute <= 30, "risk.max_commands_per_minute 3..30")
     need(Decimal(0) < r.backoff_start_seconds <= r.backoff_cap_seconds, "backoff range")
-    need(r.key_expiry_margin_seconds >= 60, "risk.key_expiry_margin_seconds >= 60")
+    need(120 <= r.key_expiry_margin_seconds <= 3600, "risk.key_expiry_margin_seconds 120..3600")
+    need(0 <= r.key_warn_minutes <= 1440, "risk.key_warn_minutes 0..1440")
     need(d.deadline_seconds >= 30 + d.refresh_seconds, "dms deadline >= refresh + 30 s")
     need(d.refresh_seconds >= 10, "dms.refresh_seconds >= 10")
     s = cfg.settings

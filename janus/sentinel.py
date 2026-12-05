@@ -96,8 +96,11 @@ class Sentinel:
             if left <= 90_000:
                 return Decision("STOPPED", "flat", False, sign_nothing=True, reasons=["key_expired"])
             if left <= r.key_expiry_margin_seconds * 1000:
+                # Last minutes of the key: cancel entries and go flat (reduce-only IOC from
+                # one step), then wait for the renewed key with nothing working.
                 return Decision("REDUCE", "reduce" if step_pos else "flat", False,
-                                cancel_entries=True, reasons=["key_expiring"])
+                                cancel_entries=True, emergency_ioc=step_pos >= c.step,
+                                reasons=["key_expiring"])
         if not c.journal_healthy:
             return Decision("REDUCE", "reduce" if step_pos else "flat", False, cancel_entries=True,
                             reasons=["journal_unhealthy"])

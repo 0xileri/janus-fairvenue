@@ -8,17 +8,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from . import __version__
 from .autopsy import Autopsy
 from .config import Config, SecretPaths, as_public_dict
 from .echo import Echo
+from .health import write_heartbeat
 from .journal import Journal, redact
 from .models import (BUY, P_DMS, P_EMERGENCY, P_REDUCE, P_SETTINGS, SELL, SIDES, AccountState,
                      Intent, Outcome, PublicTrade, Quote, fmt, opposite)
@@ -31,6 +35,15 @@ RECOVERY_TERMINAL = ("accepted", "rejected", "not_placed", "not_settled", "nothi
 # A print more than this long after the last good public read happened while JANUS was not
 # watching (PC asleep, reads failing): its quote state then is unknown.
 BLIND_GAP_MS = 30_000
+# Key warnings: every 30 minutes from key_warn_minutes before expiry, every 5 in the last 30.
+KEY_WARN_EVERY_MS = 30 * 60_000
+KEY_WARN_LAST_MS = 30 * 60_000
+KEY_WARN_LAST_EVERY_MS = 5 * 60_000
+REOPEN_RETRY_S = 15.0
+
+
+def utc_iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
 
 
 class Clock:
@@ -192,6 +205,15 @@ class Engine:
         self.public_backoff_until = 0.0
         self.decision: Decision | None = None
         self.expiry_noted = False
+        # After a key swap: re-read the account context and re-assert the fee mode.
+        self.settings_recheck = False
+        self.key_warned: tuple[int, int, int] | None = None
+        self.reopen_failed = False
+        self.next_reopen = 0.0
+        self.stop_reason: str | None = None
+        self.last_account_wall_ms: int | None = None
+        # systemd notify (READY, WATCHDOG, STATUS, STOPPING). The CLI wires it; tests may too.
+        self.notify: Callable[[str], Any] = lambda _message: None
         # Public prints: our best working price per side each time it changes (local wall
         # time), so each new print can be judged against where JANUS stood when it happened.
         self.started_wall_ms = self.clock.wall_ms()
@@ -301,6 +323,8 @@ class Engine:
             self.journal.event("account_read_failed", code=getattr(error, "code", "error"))
             return None
         self.last_account = now
+        self.last_account_wall_ms = self.clock.wall_ms()
+        self.notify("WATCHDOG=1")
         if with_context:
             self.last_context = now
             self.fee_mode, self.leverage = acct.fee_mode, acct.leverage
@@ -327,8 +351,8 @@ class Engine:
         fees = sum((f.fee for f in new_fills), Decimal(0))
         happened = self.score.on_account(acct, latest.mark if latest else acct.market.mark,
                                          len(new_fills), fees, self.clock.wall_ms())
-        if "new_day" in happened:
-            self.ritual_day = None
+        if "new_day" in happened and self.ritual_day != happened["new_day"]:
+            self.ritual_day = None  # (Not when the ritual already ran for this day.)
         if "flow" in happened:
             log.info(event("external_flow", amount=happened["flow"]))
         self.dirty = False
@@ -377,7 +401,8 @@ class Engine:
             taker_fee_rate=fees.get("fixed_taker_rate", Decimal("0.00012")),
             hour_pnl=self.score.hour_pnl(), day_pnl=self.score.day_pnl(),
             key_expires_ms=getattr(self.adapter, "expires_at_ms", None) if self.signed else None,
-            ritual_pending=self.signed and self.ritual_day != day_start(self.clock.wall_ms()))
+            ritual_pending=self.signed and (self.ritual_day != day_start(self.clock.wall_ms())
+                                            or self.settings_recheck))
 
     def build_intents(self, d: Decision) -> tuple[dict[str, Quote], list[Intent]]:
         latest, acct = self.echo.latest(), self.echo.account
@@ -421,10 +446,13 @@ class Engine:
 
         Settings change only when flat with no working orders and admission allows it. If
         flat but orders are still working, wait a few ticks while OBSERVE cancels them. With
-        a position, finish without touching settings so quoting is never blocked.
+        a position, finish without touching settings so quoting is never blocked. The same
+        check runs again after a key swap (``settings_rechecked``), in case the account went
+        back to another fee mode.
         """
         acct = self.echo.account
-        if not self.signed or acct is None or self.ritual_day == day_start(self.clock.wall_ms()):
+        today = day_start(self.clock.wall_ms())
+        if not self.signed or acct is None or (self.ritual_day == today and not self.settings_recheck):
             return []
         s = self.cfg.settings
         flat, idle = acct.position == 0, not self.own.any_working()
@@ -445,11 +473,13 @@ class Engine:
         if intents:
             self.ritual_attempts += 1
         if not intents and d.reasons in (["day_open_ritual"], []) and self.score.last_equity is not None:
-            self.ritual_day = day_start(self.clock.wall_ms())
+            kind = "day_open" if self.ritual_day != today else "settings_rechecked"
+            self.ritual_day = today
+            self.settings_recheck = False
             self.ritual_attempts = self.ritual_waits = 0
-            self.journal.event("day_open", equity=self.score.day_open, fee_mode=self.fee_mode,
+            self.journal.event(kind, equity=self.score.day_open, fee_mode=self.fee_mode,
                                leverage=self.leverage, position=acct.position, flat=flat)
-            log.info(event("day_open", equity=self.score.day_open, fee_mode=self.fee_mode,
+            log.info(event(kind, equity=self.score.day_open, fee_mode=self.fee_mode,
                            leverage=self.leverage, flat=flat))
         return intents
 
@@ -484,8 +514,24 @@ class Engine:
     # One tick ------------------------------------------------------------------------
 
     async def tick(self) -> TickResult:
+        """One loop step. Once it completes: key warnings, heartbeat file, watchdog ping.
+
+        A tick that raises writes no heartbeat and sends no ping, so a loop that keeps
+        failing (or hangs) for 60 s is restarted by the systemd watchdog.
+        """
+        result = await self._tick()
+        self._key_watch()
+        self._heartbeat(result)
+        return result
+
+    async def _tick(self) -> TickResult:
         if (self.cfg.state_dir / "STOP").exists():
+            self.stop_reason = "stop_file"
             self.stop.set()
+            return TickResult(None, {}, [], [])
+        if self.reopen_failed:
+            if self.clock.mono() >= self.next_reopen:
+                self._reopen()
             return TickResult(None, {}, [], [])
         if self.key_expired():
             return await self._expired_tick()
@@ -568,6 +614,7 @@ class Engine:
 
     def _apply(self, intent: Intent, outcome: Outcome) -> None:
         """State changes from one signed result, applied before the next intent is checked."""
+        self.notify("WATCHDOG=1")  # A long batch is progress, not a hang.
         now = self.clock.mono()
         if intent.kind == "dms":
             self.sentinel.on_dms(outcome.took_effect, now)
@@ -606,6 +653,54 @@ class Engine:
                         break
         self.last_quote_tick = now
 
+    # Heartbeat and key warnings --------------------------------------------------------
+
+    def _heartbeat(self, result: TickResult) -> None:
+        """Write heartbeat.json (read by ``janus health``) and ping the systemd watchdog."""
+        acct = self.echo.account
+        d = result.decision or self.decision
+        expires = getattr(self.adapter, "expires_at_ms", None) if self.signed else None
+        working = sum(1 for o in self.own.orders.values() if o.status != "cancel_sent")
+        data = {"version": __version__, "pid": os.getpid(), "mode": self.mode,
+                "wall_ms": self.clock.wall_ms(), "state": self.sentinel.state,
+                "reasons": d.reasons if d else [],
+                "agent": getattr(self.adapter, "agent", None) if self.signed else None,
+                "key_expires_ms": expires, "position": str(acct.position) if acct else None,
+                "working": working, "fee_mode": self.fee_mode,
+                "last_account_ms": self.last_account_wall_ms,
+                "last_public_ms": self.last_public_ok_ms,
+                "dms_armed": self.sentinel.dms_armed(self.clock.mono()) if self.live else None}
+        try:
+            write_heartbeat(self.cfg.state_dir, data)
+            self.heartbeat_failed = False
+        except OSError as error:
+            if not getattr(self, "heartbeat_failed", False):
+                self.heartbeat_failed = True
+                log.warning(event("heartbeat_failed", error=type(error).__name__))
+        key = "" if expires is None else f", key {(expires - self.clock.wall_ms()) / 3_600_000:.1f} h"
+        self.notify(f"WATCHDOG=1\nSTATUS={self.sentinel.state}, position {data['position']}, "
+                    f"working {working}{key}")
+
+    def _key_watch(self) -> None:
+        """Warn in the log and journal from ``key_warn_minutes`` before the key expires."""
+        expires = getattr(self.adapter, "expires_at_ms", None) if self.signed else None
+        if expires is None or self.reopen_failed:
+            return
+        left = expires - self.clock.wall_ms()
+        if left <= 0 or left > self.cfg.risk.key_warn_minutes * 60_000:
+            return
+        every = KEY_WARN_LAST_EVERY_MS if left <= KEY_WARN_LAST_MS else KEY_WARN_EVERY_MS
+        slot = (expires, every, left // every)
+        if slot == self.key_warned:
+            return
+        self.key_warned = slot
+        margin = self.cfg.risk.key_expiry_margin_seconds * 1000
+        values = {"agent": getattr(self.adapter, "agent", None), "expires_utc": utc_iso(expires),
+                  "minutes_left": left // 60_000, "quoting_until_utc": utc_iso(expires - margin),
+                  "renew": "deploy/renew-key-remote.sh HOST"}
+        self.journal.event("key_expiring", **values)
+        log.warning(event("key_expiring", **values))
+
     # Key rotation, shutdown, flatten ---------------------------------------------------
 
     async def rotate_key(self) -> None:
@@ -634,14 +729,40 @@ class Engine:
         retired.mkdir(mode=0o700, exist_ok=True)
         current.rename(retired / f"{self.adapter.agent}.json")
         incoming.rename(current)
-        self.adapter = self.reopen(self.paths)
-        assert self.executor is not None
-        self.executor.adapter = self.adapter
+        self.journal.event("key_rotated", agent=public["agent"], expires_at_ms=public["expires_at_ms"])
+        log.info(event("key_rotated", agent=public["agent"],
+                       expires_utc=utc_iso(int(public["expires_at_ms"]))))
+        self._reopen()
+
+    def _reopen(self) -> bool:
+        """Open the (new) current key. On failure, retry every 15 s and sign nothing meanwhile.
+
+        Afterwards the next tick reads the account and its context at once (the hourly stamp
+        and the fee mode come from that read), re-checks the fee mode like day open, and arms
+        the new key's dead man's switch before any new entry.
+        """
+        assert self.paths is not None and self.reopen is not None and self.executor is not None
+        try:
+            adapter = self.reopen(self.paths)
+        except Exception as error:  # noqa: BLE001
+            self.reopen_failed = True
+            self.next_reopen = self.clock.mono() + REOPEN_RETRY_S
+            code = getattr(error, "code", type(error).__name__)
+            self.journal.event("reopen_failed", code=code)
+            log.warning(event("reopen_failed", code=code, retry_s=REOPEN_RETRY_S))
+            return False
+        if self.reopen_failed:
+            self.journal.event("reopened", agent=getattr(adapter, "agent", None))
+        self.reopen_failed = False
+        self.adapter = adapter
+        self.executor.adapter = adapter
         self.sentinel.dms_armed_mono = None
         self.dirty = True
+        self.last_context = -1e9
+        self.settings_recheck = True
         self.expiry_noted = False
-        self.journal.event("key_rotated", agent=public["agent"], expires_at_ms=public["expires_at_ms"])
-        log.info(event("key_rotated", agent=public["agent"]))
+        self.key_warned = None
+        return True
 
     async def _kill_all(self, reason: str) -> Outcome | None:
         if self.executor is None or self.adapter.has_pending() or self.key_expired():
@@ -680,13 +801,19 @@ class Engine:
         return position
 
     async def shutdown(self) -> None:
+        self.notify("STOPPING=1")
+        if self.reopen_failed:  # No usable key: nothing can be signed or read.
+            self.journal.event("stopped", mode=self.mode, reason=self.stop_reason)
+            return
         if self.signed and self.live:
             for _ in range(60):  # Up to about a minute of exact-original recovery.
+                self.notify("WATCHDOG=1")
                 if not self.adapter.has_pending():
                     break
                 await self.recover()
                 await asyncio.sleep(1)
             outcome = await self._kill_all("shutdown")
+            self.notify("WATCHDOG=1")
             log.info(event("shutdown_kill_all", status=outcome.status if outcome else None))
             if self.flatten_on_stop:
                 await self.flatten()
@@ -696,12 +823,16 @@ class Engine:
                 self.journal.event("final_snapshot", position=acct.position, wallet=acct.wallet,
                                    working=len(self.own.orders))
             self.adapter.close()
-        self.journal.event("stopped", mode=self.mode)
+        self.journal.event("stopped", mode=self.mode, reason=self.stop_reason)
 
     async def run(self) -> None:
-        self.journal.event("started", mode=self.mode, config=as_public_dict(self.cfg),
-                           agent=getattr(self.adapter, "agent", None))
-        log.info(event("started", mode=self.mode, agent=getattr(self.adapter, "agent", None)))
+        expires = getattr(self.adapter, "expires_at_ms", None) if self.signed else None
+        self.journal.event("started", mode=self.mode, version=__version__,
+                           config=as_public_dict(self.cfg),
+                           agent=getattr(self.adapter, "agent", None), expires_at_ms=expires)
+        log.info(event("started", mode=self.mode, version=__version__,
+                       agent=getattr(self.adapter, "agent", None)))
+        self.notify("READY=1")
         if self.signed and self.adapter.has_pending():
             log.info(event("startup_pending_original"))
         while not self.stop.is_set():

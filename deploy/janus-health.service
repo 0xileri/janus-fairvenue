@@ -1,0 +1,17 @@
+# One-shot health check, run by janus-health.timer every 5 minutes. Read-only on JANUS: it
+# reads ~/.janus/heartbeat.json and the journal, writes ~/.janus/health.txt (one line) and, if
+# ~/.janus/alerts.env (0600) holds TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, sends Telegram
+# alerts for a restart, a tick older than 2 min, a missed hourly stamp or a key under 90 min.
+[Unit]
+Description=JANUS health line and alerts
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=janus
+WorkingDirectory=/home/janus/janus
+ExecStart=/home/janus/venv/bin/python -B -m janus health --config /home/janus/janus/config.toml --alert --alerts-env /home/janus/.janus/alerts.env
+TimeoutStartSec=60
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true

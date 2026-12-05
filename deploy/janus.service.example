@@ -1,15 +1,26 @@
-# systemd unit for a small Linux VPS. Defaults to OBSERVE (public reads only).
+# systemd unit for a small Linux VPS (JANUS 1.3.4+). Defaults to OBSERVE (public reads only).
 # Going live is an explicit edit: change ExecStart to the live line below, then
 #   sudo systemctl daemon-reload && sudo systemctl restart janus
-# Install:  sudo cp janus.service.example /etc/systemd/system/janus.service
-#           sudo systemctl enable --now janus
+# deploy/vps-install.sh installs it once; deploy/vps-upgrade.sh replaces it and keeps the mode
+# (live or observe) of the unit it replaces.
 [Unit]
 Description=JANUS FairVenue TS2 TESTNET maker bot (mock tokens)
 After=network-online.target time-sync.target
 Wants=network-online.target
+# Never give up restarting (the default stops after 5 starts in 10 s).
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# JANUS sends READY=1 once started, then WATCHDOG=1 after every completed tick, account read
+# and signed request. With no ping for 60 s (a hung loop, or ticks failing for a minute)
+# systemd sends SIGTERM (graceful shutdown if the loop still runs), SIGKILL 30 s later, and
+# restarts it.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+WatchdogSignal=SIGTERM
+TimeoutAbortSec=30
+TimeoutStartSec=120
 User=janus
 WorkingDirectory=/home/janus/janus
 # Paths only (see .env.example). The file itself must be 0600 and owned by janus.
@@ -19,8 +30,13 @@ ExecStart=/home/janus/venv/bin/python -m janus observe --config /home/janus/janu
 # SIGTERM runs the graceful shutdown: recover, kill-all, final snapshot.
 KillSignal=SIGTERM
 TimeoutStopSec=120
-Restart=on-failure
-RestartSec=15
+# Restart after any exit, crash or watchdog kill: after 10 s, growing to 2 min apart if it
+# keeps failing. Exit status 75 is a deliberate stop with ~/.janus/STOP: no restart.
+Restart=always
+RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=120
+RestartPreventExitStatus=75
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

@@ -129,8 +129,16 @@ class States(unittest.TestCase):
 
     def test_key_expiry(self):
         now = ctx().now_ms
-        expiring = armed().evaluate(ctx(key_expires_ms=now + 200_000))
-        self.assertFalse(expiring.allow_entries)
+        # Quotes until 2 minutes before expiry (v1.3.4).
+        still = armed().evaluate(ctx(key_expires_ms=now + 200_000))
+        self.assertEqual((still.state, still.allow_entries), ("QUOTE", True))
+        expiring = armed().evaluate(ctx(key_expires_ms=now + 110_000))
+        self.assertEqual((expiring.state, expiring.allow_entries, expiring.cancel_entries),
+                         ("REDUCE", False, True))
+        self.assertEqual(expiring.reasons, ["key_expiring"])
+        self.assertFalse(expiring.emergency_ioc)  # Flat: nothing to close.
+        holding = armed().evaluate(ctx(key_expires_ms=now + 110_000, position=Decimal("0.001")))
+        self.assertTrue(holding.emergency_ioc)  # Goes flat from one step.
         expired = armed().evaluate(ctx(key_expires_ms=now + 30_000))
         self.assertTrue(expired.sign_nothing)
 

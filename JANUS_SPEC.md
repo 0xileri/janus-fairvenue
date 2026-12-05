@@ -33,6 +33,18 @@ are unchanged.
 | Public trade log | Each public read parses the latest prints (the server keeps 50). Each new print is journaled once in `trades` with a verdict for where JANUS stood on the maker side when it happened. `reached`: JANUS's best working order on that side was at or inside the taker's price. `behind`: the taker filled at better prices. `no_quote`: no order on that side. `blind`: the print came more than 30 s after the last good public read (PC asleep, reads failing). `not_running`: before this process started. JANUS's side comes from its own order state at each change, so it lags the book by up to one signed round trip. |
 | Status and report | `status` shows today's prints and taker orders by verdict. `report` adds a "Public trades" section. Prints with the same time and taker side count as one taker order. |
 
+**v1.3.4 (2026-12-05, uptime for the scoring days).** Quoting, sizes and loss limits are
+unchanged.
+
+| Area | Change |
+| --- | --- |
+| Key expiry | Warn from `key_warn_minutes = 180` before expiry: every 30 min, then every 5 in the last 30 (`key_expiring` in the journal and log, `status`, health line). Quote until `key_expiry_margin_seconds = 120` before expiry (was 300, now the minimum). Then REDUCE: cancel entries and go flat, with a reduce-only IOC from one step. Sign nothing in the last 90 s. |
+| Rotation | After the swap: the next read includes the context, re-check the fee mode like day open (`settings_rechecked`, PNL re-set if the account reverted), and arm the new key's dead man's switch before any entry. A failed reopen retries every 15 s and signs nothing meanwhile. |
+| Day open | The first read of a new day no longer resets a day open that already ran. |
+| Liveness | `heartbeat.json` (0600) after every completed tick. systemd notify: READY at start; WATCHDOG after every completed tick, account read and signed request; STOPPING at shutdown. A tick that raises sends no ping. |
+| Service | `Type=notify`, `WatchdogSec=60`, `Restart=always` (10 s to 2 min backoff, no start limit). Exit status 75 after a STOP-file stop, never restarted. |
+| Health | `janus health`: one line (mode, state, tick age, key minutes left, position, working, last stamp, fills and starts today). Every 5 min from a timer. Optional Telegram alerts from a 0600 file: start or restart, tick older than 2 min, missed stamp, key under 90 min. Never logs the token. |
+
 - Rules: https://fairvenue.xyz/hackathon/rules
 - Key page: https://app.fairvenue.xyz/?setup=api-key#native-agent-key
 - SDK: https://github.com/FairVenue/fairvenue-agent-kit
@@ -118,8 +130,8 @@ is never recreated. Folders are never deleted. Rules that always hold:
 - the SDK's own custody lock is held at all times.
 
 **Key lifetime (verified on 2026-11-29).** TS2 keys expire 24 hours after creation, and
-`max_expiry_ms` equals `expires_at_ms`, so a key cannot be extended. JANUS stops new risk 5
-minutes before its key expires. It swaps in a renewed key when one appears at the incoming path:
+`max_expiry_ms` equals `expires_at_ms`, so a key cannot be extended. JANUS stops new risk 2
+minutes before its key expires (5 minutes before v1.3.4). It swaps in a renewed key when one appears at the incoming path:
 1. Resolve any pending original under the old key.
 2. Kill all orders (skipped once the old key has expired, since it can no longer sign).
 3. Retire the old key file, keeping its custody folder.

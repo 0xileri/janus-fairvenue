@@ -109,8 +109,9 @@ python -m janus dry-run --config config.toml --once    # signed reads, prints wo
 python -m janus dry-run --config config.toml           # same, looping; never signs an action
 python -m janus live    --config config.toml --confirm-testnet [--flatten-on-stop]
 python -m janus flatten --config config.toml --confirm-testnet
-python -m janus status  --config config.toml           # local journal, no secrets, today's public trades
+python -m janus status  --config config.toml           # local journal, no secrets, key time left, today's public trades
 python -m janus report  --config config.toml --day 2026-12-10
+python -m janus health  --config config.toml [--alert --alerts-env ~/.janus/alerts.env]  # one status line
 python -m unittest discover -s tests -t .
 ```
 
@@ -138,15 +139,29 @@ dies. It never closes positions: for that, use `flatten`.
 
 ## Daily key renewal
 
-TS2 keys expire 24 hours after creation and can't be extended. JANUS stops new risk 5 minutes
-before expiry. Once the key has expired, JANUS makes no reads or actions. It journals
-`key_expired` once and waits for a renewed key. To renew, run `deploy/renew-key.sh
-[downloads_dir]` and click **Create API key & download JSON**. The script moves the new key
-owner-only to the incoming path. Within a few seconds, JANUS:
+TS2 keys expire 24 hours after creation and can't be extended. Around expiry JANUS:
+- warns from 3 hours before expiry (`key_warn_minutes`), every 30 minutes and then every 5 in
+  the last 30. Warnings go to the log, the journal (`key_expiring`), `status`, the health line
+  and, if set up, Telegram;
+- keeps quoting until 2 minutes before expiry (`key_expiry_margin_seconds = 120`);
+- then cancels its entries and goes flat, with a reduce-only IOC from one step;
+- signs nothing in the last 90 seconds.
+
+Once the key has expired, JANUS makes no reads or actions. It journals `key_expired` once and
+waits for a renewed key. To renew, run `deploy/renew-key.sh [downloads_dir]` and click
+**Create API key & download JSON**. The script moves the new key owner-only to the incoming
+path. Within a few seconds, JANUS:
 1. resolves any pending original;
 2. kills its orders (skipped if the old key has already expired, since it can't sign);
 3. retires the old key to `keys/retired/`, keeping its custody folder;
-4. carries on with the new key.
+4. carries on with the new key:
+   - its first read includes the account context, so it takes the hourly stamp even when the
+     swap lands seconds before the hour;
+   - it sets the fee mode to PNL again if the account went back to FIXED
+     (`settings_rechecked`);
+   - it arms the new key's dead man's switch before any new entry.
+
+If the new key fails to open, JANUS retries every 15 seconds and signs nothing meanwhile.
 
 **Failed reads.** If an account read fails, JANUS signs nothing that tick and reads again on
 the next one. After a read deadline, the SDK refuses every call as `busy` for up to 15 s. A
@@ -156,6 +171,32 @@ rest would be refused too.
 On a VPS, run `deploy/renew-key-remote.sh HOST` in WSL on the computer whose browser downloads
 the key. It streams the new key over SSH into the server's incoming path, owner-only, and
 deletes the download. Use `--first` for the server's very first key.
+
+### Renewal routine for 9-12 Dec
+
+Scoring days are 10, 11 and 12 Dec UTC. Each day's last hourly return also needs the 00:00 stamp
+of the next day. Renew every evening from 9 to 12 Dec, about **23:00 UTC** (midnight in UTC+1),
+and always **before** the time the current key expires:
+- a new key lasts 24 h from when you create it, so creating it at about 23:00 keeps every
+  expiry in hour 23, after the stamps that matter;
+- if you are late, JANUS goes flat 2 minutes before the old key expires and waits. Nothing is
+  lost but quoting time, as long as the new key arrives before the next hour's stamp window
+  (hh:00-05).
+
+From WSL on the PC, in this folder (`/mnt/c/Users/HP/fairvenue/janus`):
+1. `deploy/remote-status.sh 13.48.183.228`: note the key line, for example
+   `key: agent 2ad47367..., expires 2026-12-09 23:04 UTC, 0.9 h left`.
+2. `deploy/renew-key-remote.sh 13.48.183.228`: the key page opens. Sign in if needed and click
+   **Create API key & download JSON**. The script streams the file to the server and deletes the
+   download. It never opens or prints it.
+3. Within a few seconds, `deploy/remote-status.sh 13.48.183.228` shows the new agent with about
+   24 h left, `renewed key waiting: no`, and the service still `active (janus live)`. The health
+   line shows `key_left_min` near 1440. `janus status` shows `settings_rechecked` with fee mode
+   PNL in its recent events.
+
+If `renewed key waiting` stays `yes` for more than a minute, or the key line still shows the old
+agent, run `deploy/remote-status.sh 13.48.183.228 --log 80` and look for `incoming_key_refused`
+or `reopen_failed`.
 
 ## Deploy on a Linux VPS
 
@@ -175,15 +216,50 @@ Ubuntu 24.04 with IPv4, ideally in the venue's region. With the server's SSH key
 4. **Go live** only after stopping every other JANUS on the same account. Edit `ExecStart` in
    `/etc/systemd/system/janus.service` to the live line, then run
    `systemctl daemon-reload && systemctl restart janus` as root.
+5. **Upgrade a running server** (one restart of about 30 s, only with the operator's OK):
+   `JANUS_ADMIN=ubuntu deploy/vps-upgrade.sh HOST`.
+   - It copies HEAD and `config.toml`, then tests them on the server in `~/janus-next` before
+     touching anything.
+   - It refuses minutes 50-09 of any hour and 23:30-00:10 UTC.
+   - It stops JANUS gracefully, switches the code, rewrites the unit with the same live or
+     observe line, installs the health timer and starts JANUS again.
+   - If the new version does not report READY and a fresh heartbeat, it restores the old unit,
+     config and commit by itself.
+
+### Uptime on the server
+
+- **systemd** (`deploy/janus.service.example`):
+  - `Type=notify`. JANUS reports READY, then pings the watchdog after every completed tick,
+    account read and signed request.
+  - With no ping for 60 s, systemd stops it and starts it again.
+  - `Restart=always`: 10 s after any exit or crash, growing to 2 minutes apart if it keeps
+    failing, and it never gives up.
+  - A stop with `~/.janus/STOP` exits with status 75, which is never restarted. Delete `STOP`,
+    then run `sudo systemctl start janus`.
+- **Heartbeat:** after every tick JANUS writes `~/.janus/heartbeat.json` (0600). It holds the
+  mode, state, key expiry, position, working orders and the last good reads.
+- **Health:** `janus-health.timer` runs `janus health` every 5 minutes. It writes one line to
+  `~/.janus/health.txt`, which `deploy/remote-status.sh` prints:
+  `2026-12-10T12:05:30Z JANUS 1.3.4 mode=live state=QUOTE tick_age=2s key_left_min=655 position=0 working=2 last_stamp=12-10 12:00+0s fills_today=3 starts_today=1 alerts=on`
+- **Telegram alerts (optional):**
+  - Sent when JANUS starts or restarts, its last tick is over 2 minutes old (and again when
+    it recovers), an hourly stamp is missed, or the key has under 90 minutes left or has
+    expired.
+  - To turn them on, create `~/.janus/alerts.env` as user `janus`, mode 0600, with two lines:
+    `TELEGRAM_BOT_TOKEN=...` and `TELEGRAM_CHAT_ID=...`. Any other mode is refused, and the
+    line shows `alerts=refused_env_not_0600`.
+  - The token is never logged or printed. A failed send shows only an HTTP code or an error
+    type.
 
 ## Files
 
 ```text
 janus/            source: cli, config, models, sdk_adapter, echo, pulse, sentinel,
                   autopsy, scoring, journal, engine
-tests/            offline tests (fake SDK adapter, no network, no keys)
-deploy/           systemd unit and key renewal helper
-~/.janus/         state (0700): janus.sqlite, logs/, reports/, janus.lock, STOP
+tests/            offline tests (fake SDK adapter, no network, no keys) and the 24 h rehearsal
+deploy/           systemd units, VPS setup, install and upgrade, key renewal, remote status
+~/.janus/         state (0700): janus.sqlite, logs/, reports/, janus.lock, STOP,
+                  heartbeat.json, health.txt, health-state.json, alerts.env (optional, 0600)
 custody dir       one folder per key, <agent id>/original.sqlite. Never delete or copy it.
 ```
 

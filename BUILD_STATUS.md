@@ -115,6 +115,53 @@ match `config.example.toml`:
 - Switchover at 23:06-23:07 UTC: the Windows task "JANUS Bot" was disabled, the PC copy stopped
   cleanly (kill-all accepted, flat, 0 working orders), and the server went live. Signed actions
   now take a median of 2.69 s, against 3.89 s from the PC. Risk limits are unchanged.
+- First hour on the server (23:07-00:17 UTC): 533 requests, all accepted except 1 rejected place.
+  RTT p50 2.68 s. 0 fills, no restarts, no warnings, and the 00:00 stamp taken at 00:00:05.
+
+## Uptime hardening, v1.3.4 (5 Dec)
+
+The goal: online, quoting and stamping every hour of 10, 11 and 12 Dec.
+- **Key expiry.**
+  - JANUS warns from 3 h before expiry: in the log, the journal (`key_expiring`), `status`,
+    the health line and the alerts.
+  - It quotes until 2 min before expiry (was 5). It then cancels entries and goes flat, with a
+    reduce-only IOC from one step.
+  - In the last 90 s it signs nothing. Once the key expires, it waits for the renewed one.
+- **Seamless rotation.**
+  - Swapping in a renewed key re-reads the account context at once, so the hourly stamp comes
+    from the first read after the swap.
+  - It re-sets PNL if the account went back to FIXED (`settings_rechecked`), and arms the new
+    key's dead man's switch before any entry.
+  - If the new key fails to open, JANUS retries every 15 s and signs nothing meanwhile. Before,
+    a failed reopen would have left it stuck.
+  - A test rotates 2 s before an hour boundary and checks the next stamp.
+- **Day open.** The first read after midnight no longer repeats the day open. It did on
+  5 Dec: two `day_open` events, 00:00:00 and 00:00:05.
+- **systemd.**
+  - `Type=notify` and `WatchdogSec=60`: JANUS pings after every completed tick, account read
+    and signed request, so a hung or failing loop is restarted within about 90 s.
+  - `Restart=always`, 10 s growing to 2 min, and the unit never gives up.
+  - Exit 75 (a stop by the STOP file) is never restarted.
+  - Checked on real systemd: READY, pings, and a watchdog kill after the pings stopped.
+- **Health.**
+  - `janus health`, run every 5 min by `janus-health.timer`, writes one line to
+    `~/.janus/health.txt`: mode, state, tick age, key minutes left, position, working orders,
+    last stamp, fills and starts today.
+  - Optional Telegram alerts, from a 0600 `~/.janus/alerts.env`: a restart, a tick older than
+    2 min, a missed stamp, or a key under 90 min. The token is never logged.
+- **Deploy.**
+  - `deploy/vps-upgrade.sh` does the one restart. It stages and tests first, refuses minutes
+    50-09 of any hour and 23:30-00:10, and keeps the unit's live or observe mode.
+  - It rolls back by itself if the new version does not come up.
+  - `vps-install.sh` now refuses to touch a running server.
+- **Rehearsal.** `python -m tests.rehearsal` simulates one UTC day, offline, with a 2.5 s
+  tick. It covers hourly flattens, the midnight flatten, a taker every 5 min, a restart at
+  14:30, and the key routine (old key expiring 23:20, renewed key at 23:10, fee mode reverted
+  to FIXED). Results:
+  - 25/25 stamps, each within 2.5 s of its hour; 24/24 hourly returns; non-zero variance;
+  - fills in every hour, under 2 steps at every hour end, flat at 24:00;
+  - 11 key warnings from 20:20;
+  - one rotation, with PNL re-set and the new key's switch armed before entries.
 
 ## Completed
 
@@ -137,10 +184,12 @@ match `config.example.toml`:
 | P2 | Microstructure, execution reliability, PNL vs FIXED fee comparison, reproducible Markdown report | `janus/autopsy.py` |
 | Ops | `README.md`, `config.example.toml`, `.env.example`, `.gitignore`, systemd unit (defaults to observe), `deploy/renew-key.sh` | |
 | Ops | VPS setup, install, remote key renewal and read-only remote status | `deploy/vps-*.sh`, `deploy/renew-key-remote.sh`, `deploy/remote-status.sh` |
+| Ops | v1.3.4 uptime: watchdog unit, restart policy, heartbeat, health timer and alerts, key warnings, 2-minute guard, rotation hardening, upgrade with rollback, 24 h rehearsal | `janus/health.py`, `janus/systemd.py`, `janus/engine.py`, `deploy/`, `tests/rehearsal.py` |
 
 ## Test results
 
-- `python -m unittest discover -s tests -t .`: **97 tests, OK** (v1.3.3), in WSL Ubuntu with Python 3.12.16.
+- `python -m unittest discover -s tests -t .`: **113 tests, OK** (v1.3.4, about 36 s because
+  of the 24 h rehearsal), in WSL Ubuntu with Python 3.12.16. 97 tests passed in v1.3.3.
 - Offline simulation (fake exchange, static book, 3 minutes):
   - 12 commands in total, 4 per minute: a dead man's switch refresh every 30 s, plus one quote
     per side each time the old one expired;
@@ -214,6 +263,8 @@ Covered by tests:
 
 1. ~~A key for JANUS~~ (done 2026-11-29). Since the move to the server, renew it daily from the
    PC with `deploy/renew-key-remote.sh HOST` (not `renew-key.sh`, which renews the PC copy).
+   Do it each evening around 23:00 UTC, before the current key expires (README, "Renewal
+   routine for 9-12 Dec").
 2. ~~Signed dry-run~~ (done, see above).
 3. **One bot per account.** `fv_bot` currently trades live on the same account. Both bots'
    orders and the position are account-wide. Stop `fv_bot` before running JANUS live, because

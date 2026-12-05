@@ -67,7 +67,8 @@ day_loss_stop_usdc = "8"
 max_commands_per_minute = 10
 backoff_start_seconds = "3"
 backoff_cap_seconds = "60"
-key_expiry_margin_seconds = 300
+key_expiry_margin_seconds = 120   # quote until 2 min before the key expires, then go flat
+key_warn_minutes = 180            # warn in log, journal and status from 3 h before expiry
 
 [dms]
 deadline_seconds = 90

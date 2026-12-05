@@ -1,4 +1,4 @@
-"""``python -m janus`` commands: observe, dry-run, live, flatten, status, report."""
+"""``python -m janus`` commands: observe, dry-run, live, flatten, status, report, health."""
 
 from __future__ import annotations
 
@@ -22,6 +22,9 @@ from .journal import Journal
 from .scoring import DAY_MS, day_start, day_stats, volumes
 
 log = logging.getLogger("janus")
+# Exit status after a stop by the STOP file. The systemd unit lists it in
+# RestartPreventExitStatus, so a deliberate stop is not undone by Restart=always.
+EXIT_STOP_FILE = 75
 
 
 def private_dir(path: Path) -> Path:
@@ -65,6 +68,9 @@ def journal_for(cfg: Config) -> Journal:
 
 
 async def run_engine(engine: Any) -> None:
+    from .systemd import notify
+
+    engine.notify = notify  # READY, WATCHDOG and STATUS for Type=notify units; no-op elsewhere.
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -72,6 +78,10 @@ async def run_engine(engine: Any) -> None:
         except (NotImplementedError, RuntimeError):
             pass
     await engine.run()
+
+
+def exit_code(engine: Any) -> int:
+    return EXIT_STOP_FILE if engine.stop_reason == "stop_file" else 0
 
 
 def open_signed(cfg: Config) -> tuple[Any, Any]:
@@ -97,7 +107,7 @@ def cmd_observe(cfg: Config, args: argparse.Namespace) -> int:
     ProcessLock(cfg.state_dir / "janus.lock")
     engine = Engine(cfg, "observe", journal_for(cfg), public=PublicMarket(API_ORIGIN))
     asyncio.run(run_engine(engine))
-    return 0
+    return exit_code(engine)
 
 
 def cmd_dry_run(cfg: Config, args: argparse.Namespace) -> int:
@@ -145,7 +155,7 @@ def cmd_live(cfg: Config, args: argparse.Namespace) -> int:
                     adapter=adapter, paths=paths, flatten_on_stop=args.flatten_on_stop,
                     reopen=lambda p: SignedAdapter.open(p)[0])
     asyncio.run(run_engine(engine))
-    return 0
+    return exit_code(engine)
 
 
 def cmd_flatten(cfg: Config, args: argparse.Namespace) -> int:
@@ -180,6 +190,14 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
     events = journal.rows("SELECT ts_ms, kind, data FROM events ORDER BY ts_ms DESC LIMIT 8")
     vol = volumes(fills)
     print(f"JANUS {__version__} status (local journal, estimates only)")
+    print(f"  {key_line(cfg, journal, now)}")
+    from .health import HEARTBEAT, read_json
+    beat = read_json(cfg.state_dir / HEARTBEAT)
+    if beat and beat.get("wall_ms"):
+        reasons = f" {beat['reasons']}" if beat.get("reasons") else ""
+        print(f"  last tick {max(0, now - int(beat['wall_ms'])) // 1000} s ago: mode {beat.get('mode')},"
+              f" state {beat.get('state')}{reasons}, working {beat.get('working')},"
+              f" dms armed {beat.get('dms_armed')}, fee mode {beat.get('fee_mode')}")
     if equity:
         ts, eq, pos, mark = equity[0]
         print(f"  last equity {eq} at {datetime.fromtimestamp(ts / 1000, timezone.utc):%Y-%m-%d %H:%M:%S}Z,"
@@ -190,6 +208,43 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
     print(f"  public trades today: {trade_summary(journal, day_start(now), now + 1).line()}")
     for ts, kind, data in events:
         print(f"  {datetime.fromtimestamp(ts / 1000, timezone.utc):%H:%M:%S}Z {kind} {data[:120]}")
+    return 0
+
+
+def key_line(cfg: Config, journal: Journal, now: int) -> str:
+    """The current key's expiry, from the heartbeat or the last start or rotation event."""
+    from .health import HEARTBEAT, read_json
+
+    beat = read_json(cfg.state_dir / HEARTBEAT) or {}
+    agent, expires = beat.get("agent"), beat.get("key_expires_ms")
+    if expires is None:
+        for (data,) in journal.rows("SELECT data FROM events WHERE kind IN ('started', 'key_rotated')"
+                                    " ORDER BY ts_ms DESC LIMIT 5"):
+            values = json.loads(data)
+            if values.get("expires_at_ms"):
+                agent, expires = values.get("agent"), int(values["expires_at_ms"])
+                break
+    if expires is None:
+        return "key: unknown (no heartbeat or key event yet)"
+    left = (int(expires) - now) / 60_000
+    when = datetime.fromtimestamp(int(expires) / 1000, timezone.utc)
+    note = ""
+    if left <= 0:
+        note = " EXPIRED: renew with deploy/renew-key-remote.sh HOST"
+    elif left <= cfg.risk.key_warn_minutes:
+        note = (f" RENEW SOON (quoting stops {cfg.risk.key_expiry_margin_seconds // 60} min before"
+                " expiry): deploy/renew-key-remote.sh HOST")
+    return (f"key: agent {str(agent)[:8]}..., expires {when:%Y-%m-%d %H:%M} UTC, "
+            f"{left / 60:.1f} h ({left:.0f} min) left{note}")
+
+
+def cmd_health(cfg: Config, args: argparse.Namespace) -> int:
+    from .health import HEALTH_LINE, run_health
+
+    private_dir(cfg.state_dir)
+    out = Path(args.out).expanduser() if args.out else cfg.state_dir / HEALTH_LINE
+    env = Path(args.alerts_env).expanduser() if args.alerts_env else None
+    print(run_health(cfg.state_dir, Path(args.db or cfg.journal_db), out, args.alert, env))
     return 0
 
 
@@ -217,7 +272,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="janus", description="JANUS FairVenue TESTNET maker bot")
     parser.add_argument("--version", action="version", version=f"janus {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("observe", "dry-run", "live", "flatten", "status", "report"):
+    for name in ("observe", "dry-run", "live", "flatten", "status", "report", "health"):
         p = sub.add_parser(name)
         p.add_argument("--config", help="TOML config without secrets")
         if name in ("live", "flatten"):
@@ -226,11 +281,16 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--flatten-on-stop", action="store_true")
         if name == "dry-run":
             p.add_argument("--once", action="store_true")
-        if name in ("status", "report"):
+        if name in ("status", "report", "health"):
             p.add_argument("--db", help="journal path (default from config)")
         if name == "report":
             p.add_argument("--day", required=True, help="UTC day, YYYY-MM-DD")
             p.add_argument("--out", help="output Markdown path")
+        if name == "health":
+            p.add_argument("--out", help="status line path (default <state_dir>/health.txt)")
+            p.add_argument("--alert", action="store_true", help="send due Telegram alerts")
+            p.add_argument("--alerts-env", help="0600 file with TELEGRAM_BOT_TOKEN and "
+                           "TELEGRAM_CHAT_ID (never logged)")
     args = parser.parse_args(argv)
     try:
         cfg = load(args.config)
@@ -239,7 +299,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.command in ("observe", "dry-run", "live", "flatten"):
         setup_logging(cfg)
     handler = {"observe": cmd_observe, "dry-run": cmd_dry_run, "live": cmd_live,
-               "flatten": cmd_flatten, "status": cmd_status, "report": cmd_report}[args.command]
+               "flatten": cmd_flatten, "status": cmd_status, "report": cmd_report,
+               "health": cmd_health}[args.command]
     try:
         raise SystemExit(handler(cfg, args))
     except ConfigError as error:

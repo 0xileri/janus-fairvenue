@@ -24,29 +24,35 @@ ssh -i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o Conne
   "janus@$HOST" "DAY=$DAY LOGN=$LOGN bash -s" <<'R'
 mode=$(systemctl show janus -p ExecStart --value | grep -oE 'janus (live|observe|dry-run)' | head -1)
 echo "service: $(systemctl is-active janus) (${mode:-unknown}), since $(systemctl show janus -p ActiveEnterTimestamp --value)"
+echo "unit: $(systemctl show janus -p Type -p Restart -p WatchdogUSec -p NRestarts | tr '\n' ' ')"
+echo "health timer: $(systemctl is-active janus-health.timer 2>/dev/null || true)"
+[ -f ~/.janus/health.txt ] && echo "health: $(cat ~/.janus/health.txt)"
 echo "clock: $(date -u +%FT%TZ), NTP synchronized: $(timedatectl show -p NTPSynchronized --value)"
 ~/venv/bin/python -B - <<'PY'
 import datetime as dt, json, os
-line = None
+# The last key line in janus.log: key (start), key_rotated, key_expiring or key_expired.
+event = None
 try:
     with open(os.path.expanduser("~/.janus/logs/janus.log"), encoding="utf-8") as f:
         for text in f:
-            if '"event": "key' in text:
-                line = text
+            if '"event": "key' in text and "{" in text:
+                try:
+                    found = json.loads(text[text.index("{"):])
+                except ValueError:
+                    continue
+                if found.get("event") == "key_expired" or found.get("expires_utc"):
+                    event = found
 except OSError:
     pass
-if line is None:
+if event is None:
     print("key: no key event in janus.log")
+elif event.get("event") == "key_expired":
+    print("key: EXPIRED, JANUS signs nothing until a renewed key arrives")
 else:
-    event = json.loads(line[line.index("{"):])
-    if event.get("event") == "key_expired":
-        print("key: EXPIRED, JANUS signs nothing until a renewed key arrives")
-    else:
-        expires = dt.datetime.fromisoformat(event["expires_utc"])
-        left = expires - dt.datetime.now(dt.timezone.utc)
-        hours = left.total_seconds() / 3600
-        print(f"key: agent {event.get('agent', '?')[:8]}..., expires {expires:%Y-%m-%d %H:%M} UTC,",
-              f"{hours:.1f} h left" if hours > 0 else "EXPIRED")
+    expires = dt.datetime.fromisoformat(event["expires_utc"])
+    hours = (expires - dt.datetime.now(dt.timezone.utc)).total_seconds() / 3600
+    print(f"key: agent {str(event.get('agent', '?'))[:8]}..., expires {expires:%Y-%m-%d %H:%M} UTC,",
+          f"{hours:.1f} h left" if hours > 0 else "EXPIRED")
 print("renewed key waiting:", "yes" if os.path.exists(os.path.expanduser("~/.janus/keys/incoming.json")) else "no")
 PY
 cd ~/janus && set -a && . ~/.janus/janus.env && set +a
