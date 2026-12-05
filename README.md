@@ -204,7 +204,9 @@ Ubuntu 24.04 with IPv4, ideally in the venue's region. With the server's SSH key
 
 1. **Prepare the server** (as root, once). This runs `deploy/vps-bootstrap.sh`, which turns on
    UTC time sync, SSH keys only, a firewall with SSH only, 1 GB swap and a `janus` user without
-   sudo, and installs the pinned SDK into `/home/janus/venv` after checking the pins' SHA-256:
+   sudo, stops automatic security updates from restarting JANUS (a needrestart override; the
+   updates still install), and installs the pinned SDK into `/home/janus/venv` after checking
+   the pins' SHA-256:
    `ssh -i ~/.ssh/janus_tokyo root@HOST 'cat >/root/vps-bootstrap.sh && bash /root/vps-bootstrap.sh' < deploy/vps-bootstrap.sh`
    On AWS (Lightsail, EC2) log in as `ubuntu` and use `sudo bash` instead (see the script's header).
 2. **Install JANUS**: `deploy/vps-install.sh HOST` (on AWS: `JANUS_ADMIN=ubuntu deploy/vps-install.sh HOST`). It copies the committed HEAD as a git bundle,

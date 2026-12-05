@@ -7,6 +7,8 @@
 # janus gets the SSH key of the user who ran sudo, or root's key without sudo.
 # It is safe to run again. It:
 #   - installs git and the Python venv module, keeps the clock in sync (UTC), adds 1 GB swap;
+#   - stops needrestart from restarting janus.service after automatic security updates: they
+#     still install, and JANUS picks up new libraries at its next planned restart or reboot;
 #   - allows SSH keys only (no passwords) and turns on the firewall with only SSH open;
 #   - creates the user "janus" with root's authorized SSH key and lets it read the system journal.
 #     janus gets no sudo: start, stop and restart the service as root;
@@ -41,6 +43,31 @@ if ! swapon --show=NAME --noheadings | grep -q .; then
   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
 fi
 swapon --show=NAME,SIZE --noheadings
+
+echo "== automatic updates: never restart janus.service"
+# unattended-upgrades runs daily, and needrestart then restarts every service that uses an
+# updated library. On 5 Dec 2026 that restarted JANUS 9 times in 4 minutes, each time with a
+# kill-all and an outcome_unknown. Updates still install; restart JANUS in a planned window.
+if [ -d /etc/needrestart ]; then
+  install -d -m 755 /etc/needrestart/conf.d
+  cat >/etc/needrestart/conf.d/janus.conf <<'EOF'
+# JANUS (FairVenue hackathon bot): never restart janus.service automatically after
+# library updates. Security updates still install; JANUS keeps running and picks up the
+# new libraries at its next planned restart (deploy/vps-upgrade.sh or a reboot).
+# Written by deploy/vps-bootstrap.sh.
+$nrconf{override_rc}{qr(^janus\.service$)} = 0;
+EOF
+  chmod 644 /etc/needrestart/conf.d/janus.conf
+  perl -c /etc/needrestart/conf.d/janus.conf 2>/dev/null || { echo "needrestart override does not parse"; exit 1; }
+  # Load the whole needrestart config the way needrestart does and check the result.
+  perl -e 'our %nrconf; eval do { local(@ARGV, $/) = "/etc/needrestart/needrestart.conf"; <> };
+    die "needrestart config error: $@" if $@;
+    for my $re (keys %{$nrconf{override_rc}}) {
+      if ("janus.service" =~ /$re/) { print "janus.service: ", ($nrconf{override_rc}{$re} ? "restart" : "skip"), "\n"; exit 0 } }
+    die "janus.service has no needrestart override\n"'
+else
+  echo "needrestart not installed: nothing restarts services after updates"
+fi
 
 echo "== SSH: keys only"
 KEYS=/root/.ssh/authorized_keys
